@@ -15,6 +15,14 @@ import { AboutModal } from './components/AboutModal.tsx';
 import { LoginModal } from './components/LoginModal.tsx';
 import { TestSeriesView } from './components/TestSeriesView.tsx';
 import { TestPlayerModal } from './components/TestPlayerModal.tsx';
+import {
+  apiClient,
+  setAuthTokens,
+  clearAuthTokens,
+  registerAuthHandlers,
+  getApiErrorMessage,
+  isRevokedSessionError
+} from './utils/apiClient.ts';
 import type { Batch, ContentItem, UserSession, CourseTestItem } from './types.ts';
 
 const LEGACY_ENROLLED_STORAGE_KEY = 'l2rstudy_enrolled';
@@ -127,6 +135,7 @@ export default function App() {
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
 
   const handleSessionExpired = React.useCallback((reason?: string) => {
+    clearAuthTokens();
     setActiveVideo(null);
     setActivePdf(null);
     setActiveBatch(null);
@@ -153,6 +162,21 @@ export default function App() {
     } catch {}
   }, []);
 
+  // Register Axios interceptor callbacks for silent session updates & explicit revocation logout
+  useEffect(() => {
+    registerAuthHandlers({
+      onRefreshed: (updatedSession) => {
+        setSession(updatedSession);
+      },
+      onRevoked: (reason) => {
+        handleSessionExpired(reason);
+      }
+    });
+    return () => {
+      registerAuthHandlers({});
+    };
+  }, [handleSessionExpired]);
+
   const persistEnrolledLocal = (userId: string, ids: string[]) => {
     if (!userId) return;
     try {
@@ -170,30 +194,10 @@ export default function App() {
     setLoadingBatches(true);
     setBatchesError(null);
     try {
-      const res = await fetch('/api/batches', {
-        cache: 'no-store',
-        credentials: 'same-origin',
-        headers: { 'X-Session-Id': activeSession.sessionId }
+      const res = await apiClient.get<{ new?: Batch[]; error?: string; msg?: string }>('/api/batches', {
+        headers: { 'X-Session-Id': activeSession.sessionId, 'Cache-Control': 'no-cache' }
       });
-      const data = await res.json().catch(() => ({}));
-
-      if (res.status === 401) {
-        handleSessionExpired(data?.error || data?.msg);
-        return;
-      }
-
-      if (res.status === 503) {
-        setBatchesError(
-          data?.error ||
-            'Vidyagram server returned 503 (Service Temporarily Unavailable). Please try again in a moment.'
-        );
-        return;
-      }
-
-      if (!res.ok) {
-        setBatchesError(data?.error || `Failed to load your batches (${res.status}).`);
-        return;
-      }
+      const data = res.data || {};
 
       const list: Batch[] = Array.isArray(data?.new) ? data.new : [];
       const merged = mergeBatches(list, loadCachedCatalog());
@@ -202,18 +206,21 @@ export default function App() {
         persistCatalogCache(merged);
       }
     } catch (err: unknown) {
-      const e = err as Error;
+      if (isRevokedSessionError(err)) {
+        handleSessionExpired(getApiErrorMessage(err));
+        return;
+      }
       const cached = loadCachedCatalog();
       if (cached.length > 0) {
         setBatches(cached);
       }
-      setBatchesError(e.message || 'Network error while fetching batches.');
+      setBatchesError(getApiErrorMessage(err, 'Network error while fetching batches.'));
     } finally {
       setLoadingBatches(false);
     }
   }, [handleSessionExpired]);
 
-  // Restore this device's permanent HttpOnly session on app startup
+  // Restore this device's permanent HttpOnly session & mint an in-memory access token on startup
   useEffect(() => {
     let cancelled = false;
 
@@ -226,59 +233,60 @@ export default function App() {
       } catch {}
 
       try {
-        const sessRes = await fetch('/api/auth/session', {
-          cache: 'no-store',
-          credentials: 'same-origin',
-          headers: { 'X-Requested-With': 'XMLHttpRequest' }
+        const res = await apiClient.get<{
+          session?: UserSession;
+          accessToken?: string;
+          accessTokenExpiresAt?: string;
+          enrolledIds?: string[];
+          batches?: Batch[];
+        }>('/api/auth/session', {
+          headers: { 'Cache-Control': 'no-cache' }
         });
 
-        if (!cancelled && sessRes.ok) {
-          const sessData = (await sessRes.json()) as {
-            session?: UserSession;
-            enrolledIds?: string[];
-            batches?: Batch[];
-          };
-          if (sessData.session) {
-            setSession(sessData.session);
-            const mergedCatalog = mergeBatches(
-              Array.isArray(sessData.batches) ? sessData.batches : [],
-              loadCachedCatalog()
-            );
-            if (mergedCatalog.length > 0) {
-              setBatches(mergedCatalog);
-              persistCatalogCache(mergedCatalog);
-            }
-            if (Array.isArray(sessData.enrolledIds)) {
-              const cleaned = mergeUniqueStrings(sessData.enrolledIds);
-              setEnrolledIds(cleaned);
-              persistEnrolledLocal(sessData.session.userId, cleaned);
-            }
-            setRestoringSession(false);
-            await fetchAccountBatches(sessData.session);
-            return;
+        if (!cancelled && res.data?.session) {
+          const sessData = res.data;
+          const restoredSession = res.data.session;
+          setAuthTokens({
+            sessionId: restoredSession.sessionId,
+            accessToken: sessData.accessToken || null,
+            accessTokenExpiresAt: sessData.accessTokenExpiresAt || null
+          });
+          setSession(restoredSession);
+          const mergedCatalog = mergeBatches(
+            Array.isArray(sessData.batches) ? sessData.batches : [],
+            loadCachedCatalog()
+          );
+          if (mergedCatalog.length > 0) {
+            setBatches(mergedCatalog);
+            persistCatalogCache(mergedCatalog);
           }
-        }
-
-        if (!cancelled && sessRes.status === 401) {
-          const errJson = (await sessRes.json().catch(() => null)) as {
-            reason?: string;
-            msg?: string;
-            error?: string;
-          } | null;
-          setSession(null);
-          setEnrolledIds([]);
-          // Show expiry notice only when an existing saved token expired or became invalid
-          if (errJson?.reason === 'expired' || errJson?.reason === 'invalid') {
-            setSessionNotice(
-              errJson.msg || errJson.error || 'Your saved login session expired. Please sign in again.'
-            );
-          } else {
-            setSessionNotice(null);
+          if (Array.isArray(sessData.enrolledIds)) {
+            const cleaned = mergeUniqueStrings(sessData.enrolledIds);
+            setEnrolledIds(cleaned);
+            persistEnrolledLocal(restoredSession.userId, cleaned);
           }
+          setRestoringSession(false);
+          await fetchAccountBatches(restoredSession);
+          return;
         }
-      } catch {
+      } catch (err: unknown) {
         if (!cancelled) {
-          setSessionNotice('Could not reach the server to verify your saved login. Please try again.');
+          const status = (err as { response?: { status?: number; data?: { reason?: string; msg?: string; error?: string } } })?.response?.status;
+          const errJson = (err as { response?: { data?: { reason?: string; msg?: string; error?: string } } })?.response?.data;
+          if (status === 401) {
+            clearAuthTokens();
+            setSession(null);
+            setEnrolledIds([]);
+            if (errJson?.reason === 'expired' || errJson?.reason === 'invalid' || errJson?.reason === 'revoked') {
+              setSessionNotice(
+                errJson.msg || errJson.error || 'Your saved login session expired. Please sign in again.'
+              );
+            } else {
+              setSessionNotice(null);
+            }
+          } else {
+            setSessionNotice('Could not reach the server to verify your saved login. Please try again.');
+          }
         }
       }
 
@@ -321,19 +329,12 @@ export default function App() {
       }
 
       if (session?.sessionId) {
-        fetch('/api/user/sync', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Requested-With': 'XMLHttpRequest',
-            'X-Session-Id': session.sessionId
-          },
-          body: JSON.stringify({
+        apiClient
+          .post('/api/user/sync', {
             sessionId: session.sessionId,
             enrolledIds: next
           })
-        }).catch(() => {});
+          .catch(() => {});
       }
 
       return next;
@@ -342,9 +343,16 @@ export default function App() {
 
   const handleLoginSuccess = (payload: {
     session: UserSession;
+    accessToken?: string;
+    accessTokenExpiresAt?: string;
     enrolledIds: string[];
     batches?: Batch[];
   }) => {
+    setAuthTokens({
+      sessionId: payload.session.sessionId,
+      accessToken: payload.accessToken || null,
+      accessTokenExpiresAt: payload.accessTokenExpiresAt || null
+    });
     // Clear previous account's UI/filter state while keeping the shared catalog visible
     setActiveVideo(null);
     setActivePdf(null);
@@ -389,18 +397,12 @@ export default function App() {
   const handleLogout = async () => {
     if (session?.sessionId) {
       try {
-        await fetch('/api/auth/logout', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Requested-With': 'XMLHttpRequest',
-            'X-Session-Id': session.sessionId
-          },
-          body: JSON.stringify({ sessionId: session.sessionId })
+        await apiClient.post('/api/auth/logout', {
+          sessionId: session.sessionId
         });
       } catch {}
     }
+    clearAuthTokens();
     setActiveVideo(null);
     setActivePdf(null);
     setActiveBatch(null);

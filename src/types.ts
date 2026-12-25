@@ -22,6 +22,11 @@ export interface AuthStatusResponse {
   connectedTo: string;
 }
 
+export interface AuthTokensPayload {
+  accessToken?: string;
+  accessTokenExpiresAt?: string;
+}
+
 export type MaterialType = 'FOLDER' | 'VIDEO' | 'PDF' | 'NOTES' | 'TEST' | string;
 
 export interface AttachedPdf {

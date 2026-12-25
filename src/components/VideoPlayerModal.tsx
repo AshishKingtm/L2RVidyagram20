@@ -21,6 +21,7 @@ import {
   RefreshCw
 } from 'lucide-react';
 import type { VideoDetails } from '../types.ts';
+import { apiClient, getApiErrorMessage, isRevokedSessionError } from '../utils/apiClient.ts';
 
 interface VideoPlayerModalProps {
   courseId: string | number;
@@ -118,21 +119,12 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         const headers: Record<string, string> = {};
         if (sessionId) headers['X-Session-Id'] = sessionId;
 
-        const res = await fetch(`/api/video_details?${q.toString()}`, { headers, cache: 'no-store' });
-        const data = await res.json().catch(() => ({}));
+        const res = await apiClient.get<VideoDetails & { error?: string; msg?: string }>(
+          `/api/video_details?${q.toString()}`,
+          { headers }
+        );
+        const data = res.data;
         if (isCancelled) return;
-        if (res.status === 401 || data?.sessionExpired) {
-          onSessionExpired?.(data?.error || data?.msg || 'Session has been terminated. Please login again.');
-          return;
-        }
-        if (!res.ok) {
-          const fallbackMsg =
-            res.status === 503
-              ? 'Vidyagram server returned 503 (Service Temporarily Unavailable). Please wait a moment and try again.'
-              : 'Failed to load lecture details from server';
-          setError(data?.error || data?.msg || fallbackMsg);
-          return;
-        }
 
         if (data && (data.success || data.video_id || data.decoded_video_link || data.file_link)) {
           setVideoData(data);
@@ -148,9 +140,18 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         }
       } catch (err: unknown) {
         if (isCancelled) return;
-        const e = err as Error;
-        console.warn('Video load warning:', e?.message || e);
-        setError(e.message || 'Failed to play this lecture');
+        if (isRevokedSessionError(err)) {
+          onSessionExpired?.(getApiErrorMessage(err, 'Session has been terminated. Please login again.'));
+          return;
+        }
+        const status = (err as { response?: { status?: number } })?.response?.status;
+        const fallbackMsg =
+          status === 503
+            ? 'Vidyagram server returned 503 (Service Temporarily Unavailable). Please wait a moment and try again.'
+            : 'Failed to play this lecture';
+        const msg = getApiErrorMessage(err, fallbackMsg);
+        console.warn('Video load warning:', msg);
+        setError(msg);
       } finally {
         if (!isCancelled) setLoading(false);
       }
@@ -268,29 +269,27 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
             if (sessionId) q.set('session_id', sessionId);
             const headers: Record<string, string> = {};
             if (sessionId) headers['X-Session-Id'] = sessionId;
-            const refreshRes = await fetch(`/api/video_details?${q.toString()}`, {
-              headers,
-              cache: 'no-store'
-            });
-            const refreshed = await refreshRes.json().catch(() => null);
-            if (refreshRes.status === 401 || refreshed?.sessionExpired) {
-              if (!isDisposed) {
-                hls.destroy();
-                onSessionExpired?.(refreshed?.error || refreshed?.msg || 'Session has been terminated. Please login again.');
-              }
-              return;
-            }
+            const refreshRes = await apiClient.get<VideoDetails>(
+              `/api/video_details?${q.toString()}`,
+              { headers }
+            );
+            const refreshed = refreshRes.data;
             const nextUrl =
               refreshed?.qualities?.[0]?.url ||
               refreshed?.decoded_video_link ||
               refreshed?.file_link ||
               '';
-            if (refreshRes.ok && nextUrl && !isDisposed) {
+            if (nextUrl && !isDisposed) {
               const nextSrc = `/video?${sessionParam}url=${encodeURIComponent(nextUrl)}`;
               attachHlsStream(nextSrc, resumeTime);
               return;
             }
-          } catch {}
+          } catch (refreshErr) {
+            if (isRevokedSessionError(refreshErr) && !isDisposed) {
+              hls.destroy();
+              onSessionExpired?.(getApiErrorMessage(refreshErr, 'Session has been terminated. Please login again.'));
+            }
+          }
         }
 
         if (data.fatal) {

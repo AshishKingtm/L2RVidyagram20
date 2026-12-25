@@ -27,6 +27,7 @@ import type {
 } from '../types.ts';
 import { formatDateTime } from '../utils/helpers.ts';
 import { loadLocalAttempts } from './TestPlayerModal.tsx';
+import { apiClient, getApiErrorMessage } from '../utils/apiClient.ts';
 
 interface TestSeriesViewProps {
   sessionId?: string;
@@ -174,24 +175,16 @@ export const TestSeriesView: React.FC<TestSeriesViewProps> = ({
       const qs = catId ? `?main_cat_id=${encodeURIComponent(catId)}` : '';
       const needCats = !categoriesLoadedRef.current;
       const [catRes, pkgRes] = await Promise.all([
-        needCats ? fetch('/api/tests/categories', { headers }).catch(() => null) : Promise.resolve(null),
-        fetch(`/api/tests/packages${qs}`, { headers })
+        needCats ? apiClient.get<{ categories?: TestCategory[] }>('/api/tests/categories', { headers }).catch(() => null) : Promise.resolve(null),
+        apiClient.get<{ packages?: TestSeriesPackage[]; error?: string }>(`/api/tests/packages${qs}`, { headers })
       ]);
-      if (catRes?.ok) {
-        const cj = await catRes.json().catch(() => ({}));
-        if (Array.isArray(cj?.categories)) {
-          setCategories(cj.categories);
-          categoriesLoadedRef.current = true;
-        }
+      if (catRes?.data?.categories && Array.isArray(catRes.data.categories)) {
+        setCategories(catRes.data.categories);
+        categoriesLoadedRef.current = true;
       }
-      const pj = await pkgRes.json().catch(() => ({}));
-      if (!pkgRes.ok) {
-        setPackagesError(pj?.error || 'Could not load test series packages.');
-        return;
-      }
-      setPackages(Array.isArray(pj?.packages) ? pj.packages : []);
+      setPackages(Array.isArray(pkgRes.data?.packages) ? pkgRes.data.packages : []);
     } catch (e: unknown) {
-      setPackagesError((e as Error).message || 'Network error.');
+      setPackagesError(getApiErrorMessage(e, 'Could not load test series packages.'));
     } finally {
       setLoadingPackages(false);
     }
@@ -209,10 +202,9 @@ export const TestSeriesView: React.FC<TestSeriesViewProps> = ({
     ) => {
       setLoadingPkgTests(true);
       try {
-        const res = await fetch(`/api/tests/package/${encodeURIComponent(pkg.id)}/series`, {
-          method: 'POST',
-          headers: { ...headers, 'Content-Type': 'application/json' },
-          body: JSON.stringify({
+        const res = await apiClient.post<{ tests?: CourseTestItem[]; total?: number; hasMore?: boolean }>(
+          `/api/tests/package/${encodeURIComponent(pkg.id)}/series`,
+          {
             start: opts.start ?? 0,
             limit: 25,
             customTag: opts.customTag ?? pkgTag,
@@ -221,10 +213,11 @@ export const TestSeriesView: React.FC<TestSeriesViewProps> = ({
             kind: opts.kind ?? pkgStage.kind,
             q: opts.q ?? pkgQuery,
             testType: 'test-series'
-          })
-        });
-        const json = await res.json().catch(() => ({}));
-        const rows = Array.isArray(json?.tests) ? (json.tests as CourseTestItem[]) : [];
+          },
+          { headers }
+        );
+        const json = res.data || {};
+        const rows = Array.isArray(json?.tests) ? json.tests : [];
         setPkgTests((prev) => (opts.append ? [...prev, ...rows] : rows));
         setPkgTotal(Number(json?.total ?? rows.length) || 0);
         setPkgHasMore(Boolean(json?.hasMore));
@@ -247,12 +240,11 @@ export const TestSeriesView: React.FC<TestSeriesViewProps> = ({
     setLoadingPkgTests(true);
     try {
       const [metaRes] = await Promise.all([
-        fetch(`/api/tests/package/${encodeURIComponent(pkg.id)}/tabs`, { headers }).catch(() => null),
+        apiClient.get<PackageTabsResponse>(`/api/tests/package/${encodeURIComponent(pkg.id)}/tabs`, { headers }).catch(() => null),
         fetchPackageTests(pkg, { start: 0, append: false, customTag: 'all', type: 'all', q: '' })
       ]);
-      if (metaRes?.ok) {
-        const mj = (await metaRes.json().catch(() => null)) as PackageTabsResponse | null;
-        if (mj) setPkgMeta(mj);
+      if (metaRes?.data) {
+        setPkgMeta(metaRes.data);
       }
     } finally {
       setLoadingPkgTests(false);
@@ -264,8 +256,11 @@ export const TestSeriesView: React.FC<TestSeriesViewProps> = ({
     setLoadingLive(true);
     liveLoadedRef.current = true;
     try {
-      const res = await fetch('/api/tests/live', { headers });
-      const json = await res.json().catch(() => ({}));
+      const res = await apiClient.get<{ live?: CourseTestItem[]; upcoming?: CourseTestItem[]; previous?: CourseTestItem[] }>(
+        '/api/tests/live',
+        { headers }
+      );
+      const json = res.data || {};
       setLiveTests({
         live: Array.isArray(json?.live) ? json.live : [],
         upcoming: Array.isArray(json?.upcoming) ? json.upcoming : [],
@@ -281,14 +276,8 @@ export const TestSeriesView: React.FC<TestSeriesViewProps> = ({
     setRegisteringId(test.id);
     try {
       const endpoint = test.isRegistered ? '/api/tests/live/unregister' : '/api/tests/live/register';
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { ...headers, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ seriesId: test.seriesId || test.id })
-      });
-      if (res.ok) {
-        void fetchLive();
-      }
+      await apiClient.post(endpoint, { seriesId: test.seriesId || test.id }, { headers });
+      void fetchLive();
     } finally {
       setRegisteringId(null);
     }
@@ -298,9 +287,11 @@ export const TestSeriesView: React.FC<TestSeriesViewProps> = ({
   const fetchDaily = useCallback(async (date: string) => {
     setLoadingDaily(true);
     try {
-      const res = await fetch(`/api/tests/daily-quiz?date=${encodeURIComponent(date)}`, { headers });
-      const json = await res.json().catch(() => ({}));
-      setDailyQuizzes(Array.isArray(json?.quizzes) ? json.quizzes : []);
+      const res = await apiClient.get<{ quizzes?: CourseTestItem[] }>(
+        `/api/tests/daily-quiz?date=${encodeURIComponent(date)}`,
+        { headers }
+      );
+      setDailyQuizzes(Array.isArray(res.data?.quizzes) ? res.data.quizzes : []);
     } finally {
       setLoadingDaily(false);
     }
@@ -310,9 +301,8 @@ export const TestSeriesView: React.FC<TestSeriesViewProps> = ({
   const fetchPyqBoards = useCallback(async () => {
     setLoadingPyq(true);
     try {
-      const res = await fetch('/api/tests/pyq', { headers });
-      const json = await res.json().catch(() => ({}));
-      const boards = Array.isArray(json?.boards) ? (json.boards as BoardItem[]) : [];
+      const res = await apiClient.get<{ boards?: BoardItem[] }>('/api/tests/pyq', { headers });
+      const boards = Array.isArray(res.data?.boards) ? res.data.boards : [];
       setPyqBoards(boards);
       if (boards.length > 0 && !selectedPyqBoardId) {
         setSelectedPyqBoardId(boards[0].id);
@@ -328,9 +318,12 @@ export const TestSeriesView: React.FC<TestSeriesViewProps> = ({
       try {
         const qs = new URLSearchParams({ examId, start: String(start), limit: '25' });
         if (q.trim()) qs.set('q', q.trim());
-        const res = await fetch(`/api/tests/pyq/papers?${qs.toString()}`, { headers });
-        const json = await res.json().catch(() => ({}));
-        const rows = Array.isArray(json?.tests) ? (json.tests as CourseTestItem[]) : [];
+        const res = await apiClient.get<{ tests?: CourseTestItem[]; total?: number; hasMore?: boolean }>(
+          `/api/tests/pyq/papers?${qs.toString()}`,
+          { headers }
+        );
+        const json = res.data || {};
+        const rows = Array.isArray(json?.tests) ? json.tests : [];
         setPyqPapers((prev) => (append ? [...prev, ...rows] : rows));
         setPyqTotal(Number(json?.total ?? rows.length) || 0);
         setPyqHasMore(Boolean(json?.hasMore));
@@ -353,18 +346,24 @@ export const TestSeriesView: React.FC<TestSeriesViewProps> = ({
 
         const [metaRes, listRes] = await Promise.all([
           !append && start === 0
-            ? fetch(`/api/tests/chapter${mainCatId ? `?mainCategoryId=${encodeURIComponent(mainCatId)}` : ''}`, { headers }).catch(() => null)
+            ? apiClient.get<{ boards?: BoardItem[]; subjects?: SubjectItem[]; mainCategoryId?: string }>(
+                `/api/tests/chapter${mainCatId ? `?mainCategoryId=${encodeURIComponent(mainCatId)}` : ''}`,
+                { headers }
+              ).catch(() => null)
             : Promise.resolve(null),
-          fetch(`/api/tests/chapter/list?${qs.toString()}`, { headers })
+          apiClient.get<{ tests?: CourseTestItem[]; total?: number; hasMore?: boolean }>(
+            `/api/tests/chapter/list?${qs.toString()}`,
+            { headers }
+          )
         ]);
-        if (metaRes?.ok) {
-          const mj = await metaRes.json().catch(() => ({}));
-          if (Array.isArray(mj?.boards)) setChBoards(mj.boards);
-          if (Array.isArray(mj?.subjects)) setChSubjects(mj.subjects);
-          if (!mainCatId && mj?.mainCategoryId) setChBoardId(String(mj.mainCategoryId));
+        if (metaRes?.data) {
+          const mj = metaRes.data;
+          if (Array.isArray(mj.boards)) setChBoards(mj.boards);
+          if (Array.isArray(mj.subjects)) setChSubjects(mj.subjects);
+          if (!mainCatId && mj.mainCategoryId) setChBoardId(String(mj.mainCategoryId));
         }
-        const lj = await listRes.json().catch(() => ({}));
-        const rows = Array.isArray(lj?.tests) ? (lj.tests as CourseTestItem[]) : [];
+        const lj = listRes.data || {};
+        const rows = Array.isArray(lj?.tests) ? lj.tests : [];
         setChTests((prev) => (append ? [...prev, ...rows] : rows));
         setChTotal(Number(lj?.total ?? rows.length) || 0);
         setChHasMore(Boolean(lj?.hasMore));
@@ -379,11 +378,14 @@ export const TestSeriesView: React.FC<TestSeriesViewProps> = ({
   const fetchSectionalMeta = useCallback(async (mainCatId = '') => {
     setLoadingSec(true);
     try {
-      const res = await fetch(`/api/tests/sectional${mainCatId ? `?mainCategoryId=${encodeURIComponent(mainCatId)}` : ''}`, { headers });
-      const json = await res.json().catch(() => ({}));
-      if (Array.isArray(json?.boards)) setSecBoards(json.boards);
-      if (Array.isArray(json?.sections)) setSecSections(json.sections);
-      if (!mainCatId && json?.mainCategoryId) setSecBoardId(String(json.mainCategoryId));
+      const res = await apiClient.get<{ boards?: BoardItem[]; sections?: SectionItem[]; mainCategoryId?: string }>(
+        `/api/tests/sectional${mainCatId ? `?mainCategoryId=${encodeURIComponent(mainCatId)}` : ''}`,
+        { headers }
+      );
+      const json = res.data || {};
+      if (Array.isArray(json.boards)) setSecBoards(json.boards);
+      if (Array.isArray(json.sections)) setSecSections(json.sections);
+      if (!mainCatId && json.mainCategoryId) setSecBoardId(String(json.mainCategoryId));
     } finally {
       setLoadingSec(false);
     }
@@ -393,9 +395,12 @@ export const TestSeriesView: React.FC<TestSeriesViewProps> = ({
     setLoadingSec(true);
     try {
       const qs = new URLSearchParams({ mainCategoryId: mainCatId, sectionId, start: String(start), limit: '25' });
-      const res = await fetch(`/api/tests/sectional/tests?${qs.toString()}`, { headers });
-      const json = await res.json().catch(() => ({}));
-      const rows = Array.isArray(json?.tests) ? (json.tests as CourseTestItem[]) : [];
+      const res = await apiClient.get<{ tests?: CourseTestItem[]; total?: number; hasMore?: boolean }>(
+        `/api/tests/sectional/tests?${qs.toString()}`,
+        { headers }
+      );
+      const json = res.data || {};
+      const rows = Array.isArray(json.tests) ? json.tests : [];
       setSecTests((prev) => (append ? [...prev, ...rows] : rows));
       setSecTotal(Number(json?.total ?? rows.length) || 0);
       setSecHasMore(Boolean(json?.hasMore));
@@ -408,9 +413,8 @@ export const TestSeriesView: React.FC<TestSeriesViewProps> = ({
   const fetchAttempted = useCallback(async () => {
     setLoadingAttempted(true);
     try {
-      const res = await fetch('/api/tests/attempted', { headers });
-      const json = await res.json().catch(() => ({}));
-      setAttemptedServer(Array.isArray(json?.tests) ? json.tests : []);
+      const res = await apiClient.get<{ tests?: CourseTestItem[] }>('/api/tests/attempted', { headers });
+      setAttemptedServer(Array.isArray(res.data?.tests) ? res.data.tests : []);
     } finally {
       setLoadingAttempted(false);
     }

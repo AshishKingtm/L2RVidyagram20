@@ -25,6 +25,7 @@ import type {
   LocalTestAttemptRecord
 } from '../types.ts';
 import { formatTimer, sanitizeHtml } from '../utils/helpers.ts';
+import { apiClient, getApiErrorMessage } from '../utils/apiClient.ts';
 
 interface TestPlayerModalProps {
   test: CourseTestItem;
@@ -183,18 +184,21 @@ export const TestPlayerModal: React.FC<TestPlayerModalProps> = ({
     let cancelled = false;
     setLoadingMeta(true);
     setMetaError(null);
-    fetch(`/api/tests/${encodeURIComponent(seriesId)}/instructions`, { headers })
-      .then((r) => r.json())
-      .then((json) => {
+    apiClient
+      .get<{ instructions?: { generalInstructionEnglish?: string; generalInstructionHindi?: string } }>(
+        `/api/tests/${encodeURIComponent(seriesId)}/instructions`,
+        { headers }
+      )
+      .then((res) => {
         if (cancelled) return;
-        const ins = json?.instructions;
+        const ins = res.data?.instructions;
         setInstructionsMap({
           en: String(ins?.generalInstructionEnglish || ''),
           hi: String(ins?.generalInstructionHindi || '')
         });
       })
       .catch((e) => {
-        if (!cancelled) setMetaError(e.message || 'Could not load instructions.');
+        if (!cancelled) setMetaError(getApiErrorMessage(e, 'Could not load instructions.'));
       })
       .finally(() => {
         if (!cancelled) setLoadingMeta(false);
@@ -208,9 +212,12 @@ export const TestPlayerModal: React.FC<TestPlayerModalProps> = ({
     setLoadingSolutions(true);
     setSolutionError(null);
     try {
-      const res = await fetch(`/api/tests/${encodeURIComponent(seriesId)}/solutions`, { headers });
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok || !Array.isArray(json?.sections) || json.sections.length === 0) {
+      const res = await apiClient.get<{ sections?: TestSection[]; error?: string }>(
+        `/api/tests/${encodeURIComponent(seriesId)}/solutions`,
+        { headers }
+      );
+      const json = res.data;
+      if (!Array.isArray(json?.sections) || json.sections.length === 0) {
         setSolutionError(json?.error || 'Detailed solutions are not available for this test yet.');
         return;
       }
@@ -221,7 +228,7 @@ export const TestPlayerModal: React.FC<TestPlayerModalProps> = ({
         setAnswers(local.answers || {});
       }
     } catch (e: unknown) {
-      setSolutionError((e as Error).message || 'Failed to load solutions.');
+      setSolutionError(getApiErrorMessage(e, 'Failed to load solutions.'));
     } finally {
       setLoadingSolutions(false);
     }
@@ -241,10 +248,9 @@ export const TestPlayerModal: React.FC<TestPlayerModalProps> = ({
     flushCurrentQuestionTime();
 
     try {
-      const res = await fetch(`/api/tests/${encodeURIComponent(seriesId)}/submit`, {
-        method: 'POST',
-        headers: { ...headers, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const res = await apiClient.post<TestSubmitResult & { error?: string }>(
+        `/api/tests/${encodeURIComponent(seriesId)}/submit`,
+        {
           answers: answersRef.current,
           marked: markedRef.current,
           visited: visitedRef.current,
@@ -254,10 +260,11 @@ export const TestPlayerModal: React.FC<TestPlayerModalProps> = ({
           testType: test.testType || 'test-series',
           packageId: test.packageId,
           courseId: test.courseId
-        })
-      });
-      const json = (await res.json().catch(() => ({}))) as TestSubmitResult & { error?: string };
-      if (!res.ok || !json?.success) {
+        },
+        { headers }
+      );
+      const json = res.data;
+      if (!json?.success) {
         submittedRef.current = false;
         setExamError(json?.error || 'Failed to submit test. Please try again.');
         setSubmitting(false);
@@ -315,9 +322,12 @@ export const TestPlayerModal: React.FC<TestPlayerModalProps> = ({
     setExamError(null);
     submittedRef.current = false;
     try {
-      const res = await fetch(`/api/tests/${encodeURIComponent(seriesId)}/questions`, { headers });
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok || !Array.isArray(json?.sections) || json.sections.length === 0) {
+      const res = await apiClient.get<{ sections?: TestSection[]; durationMins?: number; error?: string }>(
+        `/api/tests/${encodeURIComponent(seriesId)}/questions`,
+        { headers }
+      );
+      const json = res.data;
+      if (!Array.isArray(json?.sections) || json.sections.length === 0) {
         setExamError(json?.error || 'Questions are not available for this test right now.');
         return;
       }
