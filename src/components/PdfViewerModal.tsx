@@ -15,7 +15,6 @@ import {
   AlertCircle,
   RefreshCw
 } from 'lucide-react';
-import { apiClient, isRevokedSessionError } from '../utils/apiClient.ts';
 
 interface PdfViewerModalProps {
   pdfUrl: string;
@@ -76,34 +75,27 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
         const headers: Record<string, string> = {};
         if (sessionId) headers['X-Session-Id'] = sessionId;
 
-        let arrayBuffer: ArrayBuffer;
-        try {
-          const response = await apiClient.get<ArrayBuffer>(proxiedUrl, {
-            headers,
-            responseType: 'arraybuffer'
-          });
-          arrayBuffer = response.data;
-        } catch (axiosErr: unknown) {
-          const status = (axiosErr as { response?: { status?: number } })?.response?.status;
-          const rawData = (axiosErr as { response?: { data?: ArrayBuffer } })?.response?.data;
-          let errMsg = `Failed to load notes (${status || 'network'})`;
+        const response = await fetch(proxiedUrl, { headers, cache: 'no-store' });
+        if (!response.ok) {
+          let errMsg = `Failed to load notes (${response.status})`;
           try {
-            if (rawData instanceof ArrayBuffer && rawData.byteLength > 0) {
-              const decoded = new TextDecoder().decode(rawData).trim();
-              if (decoded.startsWith('{')) {
-                const parsed = JSON.parse(decoded) as { error?: string; msg?: string };
-                errMsg = parsed.error || parsed.msg || errMsg;
-              } else if (decoded.length < 240) {
-                errMsg = decoded;
-              }
+            const ct = response.headers.get('content-type') || '';
+            if (ct.includes('application/json')) {
+              const errJson = (await response.json()) as { error?: string; msg?: string };
+              errMsg = errJson.error || errJson.msg || errMsg;
+            } else {
+              const errText = (await response.text()).trim();
+              if (errText && errText.length < 240) errMsg = errText;
             }
           } catch {}
-          if (isRevokedSessionError(axiosErr)) {
+          if (response.status === 401) {
             onSessionExpired?.(errMsg);
             return;
           }
           throw new Error(errMsg);
         }
+
+        const arrayBuffer = await response.arrayBuffer();
         if (isCancelled) return;
 
         // Wait briefly for pdfjsLib to be available

@@ -60,11 +60,9 @@ function getPersistentSessionSecret(): string {
 
 const SESSION_COOKIE_NAME = 'l2r_remember_token';
 const DEVICE_COOKIE_NAME = 'l2r_device_id';
-// Chrome caps persistent cookie Max-Age at 400 days; we re-issue on every refresh/session check so it rolls forward permanently.
+// Chrome caps persistent cookie Max-Age at 400 days; we re-issue on every /api/auth/session check so it rolls forward permanently.
 const PERMANENT_COOKIE_MAX_AGE_SECS = 400 * 24 * 60 * 60;
 const DEVICE_COOKIE_MAX_AGE_SECS = 400 * 24 * 60 * 60;
-// Short-lived in-memory access token (30m) rotated silently by Axios interceptors using the permanent HttpOnly cookie.
-const ACCESS_TOKEN_TTL_SECS = 30 * 60;
 const SESSION_TOKEN_SECRET = getPersistentSessionSecret();
 
 const CRED_ENC_KEY = crypto
@@ -106,12 +104,8 @@ const VIDYAGRAM_API_BASE = String(process.env.VIDYAGRAM_API_BASE || 'https://bac
   .replace(/\/+$/, '');
 const VIDYAGRAM_CUSTOMER_ID = Number(process.env.VIDYAGRAM_CUSTOMER_ID || 781);
 
-const MEDIA_USER_AGENT =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
-
-// Avoid sending a spoofed browser User-Agent to backend.vidyagramar.com:
-// Cloudflare WAF rejects server-origin requests carrying a Mozilla UA with 403 HTML.
-const UPSTREAM_HEADERS: Record<string, string> = {
+const UPSTREAM_HEADERS = {
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
   Origin: VIDYAGRAM_SITE_URL,
   Referer: `${VIDYAGRAM_SITE_URL}/`,
   Accept: 'application/json, text/plain, */*'
@@ -145,7 +139,6 @@ interface SessionJwtPayload {
   sub: string;
   sid: string;
   did: string;
-  kind?: 'access' | 'session';
   perm?: boolean;
   rm?: boolean;
   iat: number;
@@ -248,70 +241,37 @@ function signSessionJwt(payload: SessionJwtPayload): string {
   return `${unsigned}.${base64UrlEncode(sig)}`;
 }
 
-function verifySessionJwtDetailed(token: string): {
-  payload: SessionJwtPayload | null;
-  status: 'valid' | 'expired' | 'invalid';
-} {
+function verifySessionJwt(token: string): SessionJwtPayload | null {
   const parts = String(token || '').trim().split('.');
-  if (parts.length !== 3) return { payload: null, status: 'invalid' };
+  if (parts.length !== 3) return null;
   const [headerB64, payloadB64, sigB64] = parts;
-  if (!headerB64 || !payloadB64 || !sigB64) return { payload: null, status: 'invalid' };
+  if (!headerB64 || !payloadB64 || !sigB64) return null;
   try {
     const header = JSON.parse(base64UrlDecode(headerB64)) as { alg?: string };
-    if (header.alg !== 'HS256') return { payload: null, status: 'invalid' };
+    if (header.alg !== 'HS256') return null;
     const unsigned = `${headerB64}.${payloadB64}`;
     const expectedSig = base64UrlEncode(crypto.createHmac('sha256', SESSION_TOKEN_SECRET).update(unsigned).digest());
     const sigBuf = Buffer.from(sigB64, 'utf8');
     const expBuf = Buffer.from(expectedSig, 'utf8');
-    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
-      return { payload: null, status: 'invalid' };
-    }
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) return null;
     const payload = JSON.parse(base64UrlDecode(payloadB64)) as Partial<SessionJwtPayload>;
-    if (!payload.sub || !payload.sid || !payload.did) return { payload: null, status: 'invalid' };
-    const isAccessToken = payload.kind === 'access';
-    const isPermanent = !isAccessToken && payload.perm === true;
-    const nowSec = Math.floor(Date.now() / 1000);
-    if (!isPermanent && (typeof payload.exp !== 'number' || payload.exp <= nowSec)) {
-      return { payload: null, status: 'expired' };
+    if (!payload.sub || !payload.sid || !payload.did) return null;
+    const isPermanent = payload.perm === true;
+    if (!isPermanent && (typeof payload.exp !== 'number' || payload.exp <= Math.floor(Date.now() / 1000))) {
+      return null;
     }
     return {
-      status: 'valid',
-      payload: {
-        sub: String(payload.sub),
-        sid: String(payload.sid),
-        did: String(payload.did),
-        kind: isAccessToken ? 'access' : 'session',
-        perm: isPermanent,
-        rm: Boolean(payload.rm),
-        iat: Number(payload.iat || 0),
-        exp: Number(payload.exp || nowSec + PERMANENT_COOKIE_MAX_AGE_SECS)
-      }
+      sub: String(payload.sub),
+      sid: String(payload.sid),
+      did: String(payload.did),
+      perm: isPermanent,
+      rm: Boolean(payload.rm),
+      iat: Number(payload.iat || 0),
+      exp: Number(payload.exp || Math.floor(Date.now() / 1000) + PERMANENT_COOKIE_MAX_AGE_SECS)
     };
   } catch {
-    return { payload: null, status: 'invalid' };
+    return null;
   }
-}
-
-function verifySessionJwt(token: string): SessionJwtPayload | null {
-  return verifySessionJwtDetailed(token).payload;
-}
-
-function issueAccessToken(session: SessionRecord): { accessToken: string; accessTokenExpiresAt: string } {
-  const nowSec = Math.floor(Date.now() / 1000);
-  const expSec = nowSec + ACCESS_TOKEN_TTL_SECS;
-  const accessToken = signSessionJwt({
-    sub: session.userId,
-    sid: session.sessionId,
-    did: session.deviceId,
-    kind: 'access',
-    perm: false,
-    iat: nowSec,
-    exp: expSec
-  });
-  return {
-    accessToken,
-    accessTokenExpiresAt: new Date(expSec * 1000).toISOString()
-  };
 }
 
 function appendHttpOnlyCookie(res: Response, name: string, value: string, maxAgeSecs?: number) {
@@ -457,34 +417,31 @@ function pruneExpiredSessions() {
 
 function resolveSessionDetailsFromReq(req: Request): {
   session: SessionRecord | null;
-  reason: 'ok' | 'missing' | 'invalid' | 'access_expired';
+  reason: 'ok' | 'missing' | 'invalid';
 } {
-  const authHeader = String(req.headers.authorization || '').trim();
-  const bearerToken = /^Bearer\s+/i.test(authHeader) ? authHeader.replace(/^Bearer\s+/i, '').trim() : '';
-  if (bearerToken) {
-    const verified = verifySessionJwtDetailed(bearerToken);
-    if (verified.status === 'valid' && verified.payload) {
-      const stored = userStore.sessions[verified.payload.sid];
-      if (!stored || stored.userId !== verified.payload.sub) return { session: null, reason: 'invalid' };
-      if (ensurePermanentSession(stored)) saveUserStore();
-      return { session: stored, reason: 'ok' };
-    }
-    if (verified.status === 'expired') {
-      return { session: null, reason: 'access_expired' };
-    }
-  }
-
   const cookies = parseCookies(req);
   const cookieToken = String(cookies[SESSION_COOKIE_NAME] || '').trim();
 
   if (cookieToken) {
-    const verified = verifySessionJwtDetailed(cookieToken);
-    if (verified.status === 'valid' && verified.payload) {
-      const stored = userStore.sessions[verified.payload.sid];
+    const payload = verifySessionJwt(cookieToken);
+    if (payload) {
+      const stored = userStore.sessions[payload.sid];
       if (!stored) return { session: null, reason: 'invalid' };
-      if (stored.userId !== verified.payload.sub || (stored.deviceId && stored.deviceId !== verified.payload.did)) {
+      if (stored.userId !== payload.sub || (stored.deviceId && stored.deviceId !== payload.did)) {
         return { session: null, reason: 'invalid' };
       }
+      if (ensurePermanentSession(stored)) saveUserStore();
+      return { session: stored, reason: 'ok' };
+    }
+  }
+
+  const authHeader = String(req.headers.authorization || '').trim();
+  const bearerToken = /^Bearer\s+/i.test(authHeader) ? authHeader.replace(/^Bearer\s+/i, '').trim() : '';
+  if (bearerToken) {
+    const payload = verifySessionJwt(bearerToken);
+    if (payload) {
+      const stored = userStore.sessions[payload.sid];
+      if (!stored || stored.userId !== payload.sub) return { session: null, reason: 'invalid' };
       if (ensurePermanentSession(stored)) saveUserStore();
       return { session: stored, reason: 'ok' };
     }
@@ -493,39 +450,6 @@ function resolveSessionDetailsFromReq(req: Request): {
   const sessionId = String(
     req.headers['x-session-id'] ||
       req.query.session_id ||
-      (req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>).sessionId : '') ||
-      ''
-  ).trim();
-  if (!sessionId) return { session: null, reason: 'missing' };
-
-  const stored = userStore.sessions[sessionId];
-  if (!stored) return { session: null, reason: 'invalid' };
-  if (ensurePermanentSession(stored)) saveUserStore();
-  return { session: stored, reason: 'ok' };
-}
-
-function resolveRefreshSessionFromReq(req: Request): {
-  session: SessionRecord | null;
-  reason: 'ok' | 'missing' | 'invalid';
-} {
-  const cookies = parseCookies(req);
-  const cookieToken = String(cookies[SESSION_COOKIE_NAME] || '').trim();
-
-  if (cookieToken) {
-    const verified = verifySessionJwtDetailed(cookieToken);
-    if (verified.status === 'valid' && verified.payload && verified.payload.kind !== 'access') {
-      const stored = userStore.sessions[verified.payload.sid];
-      if (!stored) return { session: null, reason: 'invalid' };
-      if (stored.userId !== verified.payload.sub || (stored.deviceId && stored.deviceId !== verified.payload.did)) {
-        return { session: null, reason: 'invalid' };
-      }
-      if (ensurePermanentSession(stored)) saveUserStore();
-      return { session: stored, reason: 'ok' };
-    }
-  }
-
-  const sessionId = String(
-    req.headers['x-session-id'] ||
       (req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>).sessionId : '') ||
       ''
   ).trim();
@@ -551,19 +475,6 @@ function serializePublicSession(session: SessionRecord) {
     syncedAt: session.createdAt,
     permanent: true
   };
-}
-
-function sendAccessExpiredIfNeeded(res: Response, reason: 'ok' | 'missing' | 'invalid' | 'access_expired') {
-  if (reason === 'access_expired') {
-    res.status(401).json({
-      success: false,
-      code: 'ACCESS_TOKEN_EXPIRED',
-      sessionExpired: false,
-      error: 'Access token expired. Refresh required.'
-    });
-    return true;
-  }
-  return false;
 }
 
 function buildAuthHeaders(session: SessionRecord): Record<string, string> {
@@ -1325,18 +1236,7 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
       data?: Record<string, unknown> | null;
     } | null;
 
-    if (!json) {
-      console.warn('[auth/login] Non-JSON upstream response', {
-        status: upstream.status,
-        contentType: upstream.headers.get('content-type') || 'unknown',
-        cfRay: upstream.headers.get('cf-ray') || null
-      });
-      const msg =
-        upstream.status === 403
-          ? 'Vidyagram temporarily blocked the login request (403). Please wait a moment and try again.'
-          : `Unexpected response from Vidyagram (${upstream.status}). Please try again.`;
-      return res.status(502).json({ success: false, msg });
-    }
+    if (!json) return res.status(502).json({ success: false, msg: `Unexpected response (${upstream.status}).` });
     const innerData = json.data && typeof json.data === 'object' ? json.data : null;
 
     if (innerData?.requiresOtp && innerData?.preAuthToken) {
@@ -1357,15 +1257,7 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
 
     enrollUserInGlobalCatalog(session.userId);
     setSessionCookies(res, session);
-    const { accessToken, accessTokenExpiresAt } = issueAccessToken(session);
-    return res.json({
-      success: true,
-      session: serializePublicSession(session),
-      accessToken,
-      accessTokenExpiresAt,
-      enrolledIds: session.enrolledIds,
-      batches: getGlobalBatches()
-    });
+    return res.json({ success: true, session: serializePublicSession(session), enrolledIds: session.enrolledIds, batches: getGlobalBatches() });
   } catch (err: unknown) {
     return res.status(502).json({ success: false, msg: (err as Error).message || 'Login server error.' });
   }
@@ -1388,18 +1280,6 @@ app.post('/api/auth/verify_otp', async (req: Request, res: Response) => {
     if (upstream.status === 503) return res.status(503).json({ success: false, msg: 'Vidyagram server returned 503.' });
 
     const json = (await upstream.json().catch(() => null)) as { state?: number; msg?: string; data?: Record<string, unknown> | null } | null;
-    if (!json) {
-      console.warn('[auth/verify_otp] Non-JSON upstream response', {
-        status: upstream.status,
-        cfRay: upstream.headers.get('cf-ray') || null
-      });
-      return res.status(502).json({
-        success: false,
-        msg: upstream.status === 403
-          ? 'Vidyagram temporarily blocked OTP verification (403). Please try again.'
-          : `Unexpected response from Vidyagram (${upstream.status}).`
-      });
-    }
     if (!upstream.ok || !json?.data) return res.status(401).json({ success: false, msg: json?.msg || 'Wrong OTP.' });
 
     const deviceId = getOrCreateDeviceId(req);
@@ -1408,77 +1288,14 @@ app.post('/api/auth/verify_otp', async (req: Request, res: Response) => {
 
     enrollUserInGlobalCatalog(session.userId);
     setSessionCookies(res, session);
-    const { accessToken, accessTokenExpiresAt } = issueAccessToken(session);
-    return res.json({
-      success: true,
-      session: serializePublicSession(session),
-      accessToken,
-      accessTokenExpiresAt,
-      enrolledIds: session.enrolledIds,
-      batches: getGlobalBatches()
-    });
+    return res.json({ success: true, session: serializePublicSession(session), enrolledIds: session.enrolledIds, batches: getGlobalBatches() });
   } catch (err: unknown) {
     return res.status(502).json({ success: false, msg: (err as Error).message || 'OTP verification failed.' });
   }
 });
 
-app.post('/api/auth/refresh', async (req: Request, res: Response) => {
-  if (!isCsrfSafeMutation(req)) {
-    return res.status(403).json({ success: false, refreshRevoked: false, msg: 'Cross-origin request blocked.' });
-  }
-  const { session, reason } = resolveRefreshSessionFromReq(req);
-  if (!session) {
-    console.warn(`[auth/refresh] rejected reason=${reason}`);
-    if (reason === 'invalid') clearSessionCookie(res);
-    return res.status(401).json({
-      success: false,
-      refreshRevoked: true,
-      sessionExpired: true,
-      reason,
-      msg: reason === 'invalid' ? 'Your saved session is no longer valid. Please sign in again.' : 'Please sign in first.'
-    });
-  }
-
-  const force = Boolean(req.body && typeof req.body === 'object' && (req.body as Record<string, unknown>).force);
-  const refreshState = await tryRefreshSessionToken(session, force);
-
-  if (refreshState === 'auth_rejected') {
-    console.warn(`[auth/refresh] upstream explicitly revoked session for user=${session.userId}`);
-    clearSessionCookie(res);
-    return res.status(401).json({
-      success: false,
-      refreshRevoked: true,
-      sessionExpired: true,
-      reason: 'revoked',
-      msg: 'Vidyagram rejected your saved login. Please sign in again.'
-    });
-  }
-
-  if (refreshState === 'transient_error' && force) {
-    console.warn(`[auth/refresh] transient upstream failure for user=${session.userId}; preserving session`);
-    return res.status(503).json({
-      success: false,
-      refreshRevoked: false,
-      transient: true,
-      msg: 'Vidyagram is temporarily unreachable. Keeping your session active.'
-    });
-  }
-
-  touchSessionActivity(session);
-  saveUserStore();
-  setSessionCookies(res, session);
-  const { accessToken, accessTokenExpiresAt } = issueAccessToken(session);
-  console.log(`[auth/refresh] rotated access token for user=${session.userId} force=${force} state=${refreshState}`);
-  return res.json({
-    success: true,
-    session: serializePublicSession(session),
-    accessToken,
-    accessTokenExpiresAt
-  });
-});
-
 app.get('/api/auth/session', async (req: Request, res: Response) => {
-  const { session, reason } = resolveRefreshSessionFromReq(req);
+  const { session, reason } = resolveSessionDetailsFromReq(req);
   if (!session) {
     if (reason === 'invalid') clearSessionCookie(res);
     return res.status(401).json({ success: false, authenticated: false, sessionExpired: reason === 'invalid', reason });
@@ -1487,7 +1304,7 @@ app.get('/api/auth/session', async (req: Request, res: Response) => {
   const refreshState = await tryRefreshSessionToken(session, false);
   if (refreshState === 'auth_rejected') {
     clearSessionCookie(res);
-    return res.status(401).json({ success: false, authenticated: false, refreshRevoked: true, sessionExpired: true, reason: 'expired', msg: 'Vidyagram rejected your saved login. Please sign in again.' });
+    return res.status(401).json({ success: false, authenticated: false, sessionExpired: true, reason: 'expired', msg: 'Vidyagram rejected your saved login. Please sign in again.' });
   }
 
   // Always roll the permanent HttpOnly cookie window forward on session restore
@@ -1506,7 +1323,7 @@ app.get('/api/auth/session', async (req: Request, res: Response) => {
       if (relogState === 'auth_rejected') {
         invalidateSession(session);
         clearSessionCookie(res);
-        return res.status(401).json({ success: false, authenticated: false, refreshRevoked: true, sessionExpired: true, reason: 'expired', msg: 'Vidyagram rejected your saved login. Please sign in again.' });
+        return res.status(401).json({ success: false, authenticated: false, sessionExpired: true, reason: 'expired', msg: 'Vidyagram rejected your saved login. Please sign in again.' });
       }
     } else if (checkRes.ok && checkJson) {
       const batches = extractMyCourses(checkJson);
@@ -1519,14 +1336,11 @@ app.get('/api/auth/session', async (req: Request, res: Response) => {
   touchSessionActivity(session);
   saveUserStore();
 
-  const { accessToken, accessTokenExpiresAt } = issueAccessToken(session);
   const cachedGlobal = myCoursesCache.get(session.sessionId)?.batches || [];
   return res.json({
     success: true,
     authenticated: true,
     session: serializePublicSession(session),
-    accessToken,
-    accessTokenExpiresAt,
     enrolledIds: userStore.enrolledByUser[session.userId] || session.enrolledIds || [],
     batches: getGlobalBatches(cachedGlobal)
   });
@@ -1534,7 +1348,7 @@ app.get('/api/auth/session', async (req: Request, res: Response) => {
 
 app.post('/api/auth/logout', async (req: Request, res: Response) => {
   if (!isCsrfSafeMutation(req)) return res.status(403).json({ success: false, msg: 'Cross-origin request blocked.' });
-  const session = resolveRefreshSessionFromReq(req).session || resolveSessionFromReq(req);
+  const session = resolveSessionFromReq(req);
   if (session) {
     if (session.token) {
       fetchWithTimeout(`${VIDYAGRAM_API_BASE}/users/logout`, { method: 'POST', headers: buildAuthHeaders(session) }, 5000).catch(() => {});
@@ -1565,9 +1379,8 @@ app.all('/api/user/sync', (req: Request, res: Response) => {
 app.get('/api/batches', async (req: Request, res: Response) => {
   const { session, reason } = resolveSessionDetailsFromReq(req);
   if (!session) {
-    if (sendAccessExpiredIfNeeded(res, reason)) return;
     if (reason === 'invalid') clearSessionCookie(res);
-    return res.status(401).json({ sessionExpired: true, refreshRevoked: reason === 'invalid', error: 'Please sign in first.' });
+    return res.status(401).json({ sessionExpired: true, error: 'Please sign in first.' });
   }
 
   const refreshState = await tryRefreshSessionToken(session, false);
@@ -1956,9 +1769,8 @@ app.get('/api/batch/:batchId/videos', async (req: Request, res: Response) => {
 app.get(['/api/folder_contents', '/get/folder_contentsv3'], async (req: Request, res: Response) => {
   const { session, reason } = resolveSessionDetailsFromReq(req);
   if (!session) {
-    if (sendAccessExpiredIfNeeded(res, reason)) return;
     if (reason === 'invalid') clearSessionCookie(res);
-    return res.status(401).json({ status: 401, sessionExpired: true, refreshRevoked: reason === 'invalid', error: 'Please sign in first.' });
+    return res.status(401).json({ status: 401, sessionExpired: true, error: 'Please sign in first.' });
   }
   const refreshState = await tryRefreshSessionToken(session, false);
   if (refreshState === 'auth_rejected') {
@@ -2087,11 +1899,8 @@ app.get(['/api/folder_contents', '/get/folder_contentsv3'], async (req: Request,
 });
 
 app.get('/api/course_extras', async (req: Request, res: Response) => {
-  const { session, reason } = resolveSessionDetailsFromReq(req);
-  if (!session) {
-    if (sendAccessExpiredIfNeeded(res, reason)) return;
-    return res.status(401).json({ live: [], recent: [], tests: [], sessionExpired: true, refreshRevoked: reason === 'invalid', error: 'Login required.' });
-  }
+  const { session } = resolveSessionDetailsFromReq(req);
+  if (!session) return res.status(401).json({ live: [], recent: [], tests: [], sessionExpired: true, error: 'Login required.' });
   const refreshState = await tryRefreshSessionToken(session, false);
   if (refreshState === 'auth_rejected') return res.status(401).json({ live: [], recent: [], tests: [], sessionExpired: true, error: 'Vidyagram rejected your saved login.' });
 
@@ -3196,7 +3005,7 @@ async function detectStreamType(streamUrl: string): Promise<'hls' | 'mp4'> {
   if (/\.m3u8(\?|#|$)/i.test(streamUrl)) return 'hls';
   if (/\.(mp4|webm|mkv|mov|mp3|m4a|aac|ogg|wav|opus|flac)(\?|#|$)/i.test(streamUrl)) return 'mp4';
   try {
-    const probe = await fetchWithTimeout(streamUrl, { method: 'GET', headers: { 'User-Agent': MEDIA_USER_AGENT, Origin: VIDYAGRAM_SITE_URL, Referer: `${VIDYAGRAM_SITE_URL}/`, Range: 'bytes=0-255' } }, 5000);
+    const probe = await fetchWithTimeout(streamUrl, { method: 'GET', headers: { 'User-Agent': UPSTREAM_HEADERS['User-Agent'], Origin: VIDYAGRAM_SITE_URL, Referer: `${VIDYAGRAM_SITE_URL}/`, Range: 'bytes=0-255' } }, 5000);
     const ct = (probe.headers.get('content-type') || '').toLowerCase();
     if (ct.includes('mpegurl') || ct.includes('m3u8')) return 'hls';
     if (ct.startsWith('video/') || ct.startsWith('audio/')) return 'mp4';
@@ -3209,9 +3018,8 @@ async function detectStreamType(streamUrl: string): Promise<'hls' | 'mp4'> {
 app.get(['/api/video_details', '/get/fetchVideoDetailsById'], async (req: Request, res: Response) => {
   const { session, reason } = resolveSessionDetailsFromReq(req);
   if (!session) {
-    if (sendAccessExpiredIfNeeded(res, reason)) return;
     if (reason === 'invalid') clearSessionCookie(res);
-    return res.status(401).json({ success: false, sessionExpired: true, refreshRevoked: reason === 'invalid', error: 'Please sign in first.' });
+    return res.status(401).json({ success: false, sessionExpired: true, error: 'Please sign in first.' });
   }
   const refreshState = await tryRefreshSessionToken(session, false);
   if (refreshState === 'auth_rejected') {
@@ -3305,11 +3113,8 @@ app.get(['/api/video_details', '/get/fetchVideoDetailsById'], async (req: Reques
 });
 
 app.get(['/api/pdf_proxy', '/pdf'], async (req: Request, res: Response) => {
-  const { session, reason } = resolveSessionDetailsFromReq(req);
-  if (!session) {
-    if (sendAccessExpiredIfNeeded(res, reason)) return;
-    return res.status(401).json({ sessionExpired: true, refreshRevoked: reason === 'invalid', error: 'Please sign in first.' });
-  }
+  const { session } = resolveSessionDetailsFromReq(req);
+  if (!session) return res.status(401).json({ sessionExpired: true, error: 'Please sign in first.' });
   const refreshState = await tryRefreshSessionToken(session, false);
   if (refreshState === 'auth_rejected') return res.status(401).json({ sessionExpired: true, error: 'Vidyagram rejected your saved login.' });
 
@@ -3347,7 +3152,7 @@ app.get(['/api/pdf_proxy', '/pdf'], async (req: Request, res: Response) => {
       fileName = j?.data?.fileName || fileName;
     }
 
-    const pdfRes = await fetchWith503Retry(targetPdfUrl, { headers: { 'User-Agent': MEDIA_USER_AGENT, Referer: `${VIDYAGRAM_SITE_URL}/` } }, { timeoutMs: 25000, maxRetries: 3, label: 'vidyagram/pdf_file', logTextBody: false });
+    const pdfRes = await fetchWith503Retry(targetPdfUrl, { headers: { 'User-Agent': UPSTREAM_HEADERS['User-Agent'], Referer: `${VIDYAGRAM_SITE_URL}/` } }, { timeoutMs: 25000, maxRetries: 3, label: 'vidyagram/pdf_file', logTextBody: false });
     if (!pdfRes.ok) return res.status(pdfRes.status).json({ error: `Failed to fetch PDF (${pdfRes.status})` });
 
     res.setHeader('Content-Type', 'application/pdf');
@@ -3378,7 +3183,7 @@ app.get(['/video', '/api/video_proxy'], async (req: Request, res: Response) => {
   res.on('close', onResClose);
 
   try {
-    const baseHeaders: Record<string, string> = { 'User-Agent': MEDIA_USER_AGENT, Origin: VIDYAGRAM_SITE_URL, Referer: `${VIDYAGRAM_SITE_URL}/` };
+    const baseHeaders: Record<string, string> = { 'User-Agent': UPSTREAM_HEADERS['User-Agent'], Origin: VIDYAGRAM_SITE_URL, Referer: `${VIDYAGRAM_SITE_URL}/` };
     if (req.headers.range) baseHeaders.Range = req.headers.range as string;
 
     let response = await fetchWith503Retry(rawUrl, { headers: baseHeaders }, { timeoutMs: 20000, maxRetries: 3, label: 'video_proxy', logTextBody: false, signal: clientAbort.signal });
@@ -3490,7 +3295,7 @@ app.get('/api/img_proxy', async (req: Request, res: Response) => {
     return res.status(400).send('Blocked url');
   }
   try {
-    const response = await fetchWithTimeout(parsed.toString(), { headers: { 'User-Agent': MEDIA_USER_AGENT, Accept: 'image/*,*/*;q=0.8' } }, 10000);
+    const response = await fetchWithTimeout(parsed.toString(), { headers: { 'User-Agent': UPSTREAM_HEADERS['User-Agent'], Accept: 'image/*,*/*;q=0.8' } }, 10000);
     if (!response.ok) return res.status(response.status).send('Image fetch failed');
     const ct = response.headers.get('content-type') || 'image/jpeg';
     if (!ct.startsWith('image/')) return res.status(404).send('Not an image');

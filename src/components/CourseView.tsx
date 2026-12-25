@@ -21,7 +21,6 @@ import {
 import type { Batch, ContentItem, BreadcrumbItem, CourseExtrasResponse, CourseTestItem } from '../types.ts';
 import { formatDuration, formatDateTime, TELEGRAM_URL } from '../utils/helpers.ts';
 import { loadLocalAttempts } from './TestPlayerModal.tsx';
-import { apiClient, getApiErrorMessage, isRevokedSessionError } from '../utils/apiClient.ts';
 
 interface CourseViewProps {
   batch: Batch;
@@ -79,13 +78,22 @@ export const CourseView: React.FC<CourseViewProps> = ({
       const headers: Record<string, string> = {};
       if (sessionId) headers['X-Session-Id'] = sessionId;
 
-      const res = await apiClient.get<{ status?: number; data?: ContentItem[]; error?: string; msg?: string; message?: string } | ContentItem[]>(
-        `/api/folder_contents?${params.toString()}`,
-        { headers }
-      );
-      const json = res.data;
+      const res = await fetch(`/api/folder_contents?${params.toString()}`, { headers });
+      const json = await res.json().catch(() => ({}));
+      if (res.status === 401 || json?.sessionExpired) {
+        onSessionExpired?.(json?.error || json?.msg || 'Session has been terminated. Please login again.');
+        return;
+      }
+      if (!res.ok) {
+        const msg =
+          res.status === 503
+            ? json?.error || 'Vidyagram server returned 503 (Service Temporarily Unavailable). Please try again in a moment.'
+            : json?.error || json?.message || `Failed to load course contents (${res.status})`;
+        setError(msg);
+        return;
+      }
 
-      if (!Array.isArray(json) && json?.status === 200 && Array.isArray(json.data)) {
+      if (json.status === 200 && Array.isArray(json.data)) {
         setItems(json.data);
       } else if (Array.isArray(json)) {
         setItems(json);
@@ -93,17 +101,9 @@ export const CourseView: React.FC<CourseViewProps> = ({
         setItems([]);
       }
     } catch (err: unknown) {
-      if (isRevokedSessionError(err)) {
-        onSessionExpired?.(getApiErrorMessage(err, 'Session has been terminated. Please login again.'));
-        return;
-      }
-      const status = (err as { response?: { status?: number } })?.response?.status;
-      const msg =
-        status === 503
-          ? getApiErrorMessage(err, 'Vidyagram server returned 503 (Service Temporarily Unavailable). Please try again in a moment.')
-          : getApiErrorMessage(err, 'Unable to load contents');
-      console.warn('Fetch contents warning:', msg);
-      setError(msg);
+      const e = err as Error;
+      console.warn('Fetch contents warning:', e?.message || e);
+      setError(e.message || 'Unable to load contents');
     } finally {
       setLoading(false);
     }
@@ -117,17 +117,18 @@ export const CourseView: React.FC<CourseViewProps> = ({
       if (userId) params.set('user_id', userId);
       const headers: Record<string, string> = {};
       if (sessionId) headers['X-Session-Id'] = sessionId;
-      const res = await apiClient.get<CourseExtrasResponse>(
-        `/api/course_extras?${params.toString()}`,
-        { headers }
-      );
-      setExtras(res.data);
-    } catch (err: unknown) {
-      if (isRevokedSessionError(err)) {
-        onSessionExpired?.(getApiErrorMessage(err, 'Session has been terminated. Please login again.'));
+      const res = await fetch(`/api/course_extras?${params.toString()}`, { headers });
+      if (res.status === 401) {
+        const errJson = await res.json().catch(() => ({}));
+        onSessionExpired?.(errJson?.error || 'Session has been terminated. Please login again.');
         return;
       }
-      console.warn('Could not load live/test extras:', getApiErrorMessage(err));
+      if (res.ok) {
+        const data = (await res.json()) as CourseExtrasResponse;
+        setExtras(data);
+      }
+    } catch (err) {
+      console.warn('Could not load live/test extras:', err);
     } finally {
       setExtrasLoading(false);
     }
