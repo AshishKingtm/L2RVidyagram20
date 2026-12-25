@@ -15,8 +15,7 @@ export interface UserSession {
   mobile?: string;
   firstName?: string;
   syncedAt?: string;
-  expiresAt?: string;
-  rememberMe?: boolean;
+  permanent?: boolean;
 }
 
 export interface AuthStatusResponse {
@@ -87,16 +86,150 @@ export interface BreadcrumbItem {
 
 export interface CourseTestItem {
   id: string;
+  seriesId?: string;
   title: string;
   questions: number;
   marks: number;
+  negativeMarks?: number;
   durationMins: number;
+  isFree?: boolean;
+  isBought?: boolean;
+  isAttempted?: boolean;
+  attemptedCount?: number;
+  maxAttemptLimit?: number;
+  isPause?: boolean;
+  isRegistered?: boolean;
+  bestScore?: number | null;
+  score?: number | null;
+  answered?: number | null;
+  customTag?: string;
+  year?: number;
+  shift?: number;
+  date?: string;
+  liveFrom?: string;
+  liveTo?: string;
+  examName?: string;
+  mainCategoryName?: string;
+  testType?: string;
+  isBilingual?: boolean;
+  languages?: string[];
   classTitle?: string;
   classId?: string;
+  packageId?: string;
+  courseId?: string;
 }
 
 export interface CourseExtrasResponse {
   live: ContentItem[];
   recent: ContentItem[];
   tests: CourseTestItem[];
+}
+
+export interface TestCategory {
+  id: string;
+  name: string;
+  logo?: string;
+  packageCount: number;
+}
+
+export interface TestSeriesPackage {
+  id: string;
+  name: string;
+  image: string;
+  description?: string;
+  price?: number | null;
+  isFree: boolean;
+  isBought: boolean;
+  isCombo: boolean;
+  comboPackages?: Array<Record<string, unknown>>;
+  customTag?: string;
+  mainCategoryId: string;
+  testCount: number;
+  freeCount: number;
+  attemptPercentage: number;
+  tabs: Array<{ tag?: string; count?: number } | string>;
+  languages: string[];
+}
+
+export interface PackageTabsResponse {
+  tabs: string[];
+  types: Array<{ value: string; label: string }>;
+  sections: Array<{ stage: string; kind: string; count: number }>;
+  package: Record<string, unknown> | null;
+}
+
+export interface TestQuestion {
+  qid: string;
+  secId: string;
+  topicId?: string;
+  quesType: string;
+  marks: number;
+  negativeMarks: number;
+  rawNegativeMarks?: number;
+  questionEn: string;
+  questionHi: string;
+  optionsEn: string[];
+  optionsHi: string[];
+  passageEn?: string;
+  passageHi?: string;
+  answerEn?: string;
+  answerHi?: string;
+  solutionEn?: string;
+  solutionHi?: string;
+}
+
+export interface TestSection {
+  sectionId: string;
+  sectionName: string;
+  sectionTimeMins: number;
+  seriesTimeMins: number;
+  seriesName: string;
+  isBilingual: boolean;
+  questions: TestQuestion[];
+}
+
+export interface TestSectionBreakdown {
+  sectionId: string;
+  sectionName: string;
+  total: number;
+  correct: number;
+  incorrect: number;
+  unattempted: number;
+  score: number;
+  maxMarks: number;
+}
+
+export interface TestSubmitResult {
+  success: boolean;
+  syncedToVidyagram?: boolean;
+  attemptNumber?: number | null;
+  summary: {
+    totalQuestions: number;
+    totalMarks: number;
+    score: number;
+    correct: number;
+    incorrect: number;
+    unattempted: number;
+    attempted: number;
+    accuracy: number;
+    timeSpentSecs: number;
+  };
+  sectionBreakdown: TestSectionBreakdown[];
+  solutions: TestSection[];
+}
+
+export interface LocalTestAttemptRecord {
+  seriesId: string;
+  title: string;
+  testType: string;
+  score: number;
+  totalMarks: number;
+  correct: number;
+  incorrect: number;
+  unattempted: number;
+  totalQuestions: number;
+  accuracy: number;
+  timeSpentSecs: number;
+  submittedAt: string;
+  answers: Record<string, string>;
 }

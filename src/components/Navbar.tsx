@@ -8,6 +8,7 @@ interface NavbarProps {
   enrolledCount: number;
   totalBatchCount: number;
   onGoHome: () => void;
+  onOpenTestSeries: () => void;
   isInsideCourse: boolean;
   session: UserSession | null;
   onOpenLoginModal: () => void;
@@ -18,6 +19,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   onSelectTab,
   enrolledCount,
   onGoHome,
+  onOpenTestSeries,
   isInsideCourse,
   session,
   onOpenLoginModal
@@ -49,18 +51,26 @@ export const Navbar: React.FC<NavbarProps> = ({
         {/* Right Nav: Responsive single/wrapped links */}
         <nav className="flex items-center flex-wrap justify-end gap-3 sm:gap-6 min-w-0">
           {!isInsideCourse && (
-            <button
-              onClick={() => onSelectTab(currentTab === 'wishlist' ? 'new' : 'wishlist')}
-              className={`text-[11px] sm:text-xs font-medium tracking-[0.1em] sm:tracking-[0.14em] uppercase transition-colors whitespace-nowrap shrink-0 ${
-                currentTab === 'wishlist' ? 'text-white' : 'text-zinc-400 hover:text-zinc-200'
-              }`}
-            >
-              {currentTab === 'wishlist'
-                ? 'All Batches'
-                : enrolledCount > 0
-                ? `Enrolled (${enrolledCount})`
-                : 'Enrolled'}
-            </button>
+            <>
+              <button
+                onClick={onOpenTestSeries}
+                className="text-[11px] sm:text-xs font-semibold tracking-[0.1em] sm:tracking-[0.14em] uppercase text-blue-400 hover:text-blue-300 transition-colors whitespace-nowrap shrink-0"
+              >
+                Test Series
+              </button>
+              <button
+                onClick={() => onSelectTab(currentTab === 'wishlist' ? 'new' : 'wishlist')}
+                className={`text-[11px] sm:text-xs font-medium tracking-[0.1em] sm:tracking-[0.14em] uppercase transition-colors whitespace-nowrap shrink-0 ${
+                  currentTab === 'wishlist' ? 'text-white' : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                {currentTab === 'wishlist'
+                  ? 'All Batches'
+                  : enrolledCount > 0
+                  ? `Enrolled (${enrolledCount})`
+                  : 'Enrolled'}
+              </button>
+            </>
           )}
 
           <button

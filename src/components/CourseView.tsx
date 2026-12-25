@@ -18,8 +18,9 @@ import {
   ExternalLink,
   Send
 } from 'lucide-react';
-import type { Batch, ContentItem, BreadcrumbItem, CourseExtrasResponse } from '../types.ts';
+import type { Batch, ContentItem, BreadcrumbItem, CourseExtrasResponse, CourseTestItem } from '../types.ts';
 import { formatDuration, formatDateTime, TELEGRAM_URL } from '../utils/helpers.ts';
+import { loadLocalAttempts } from './TestPlayerModal.tsx';
 
 interface CourseViewProps {
   batch: Batch;
@@ -28,6 +29,8 @@ interface CourseViewProps {
   onBackToHome: () => void;
   onPlayVideo: (videoItem: ContentItem, playlist: ContentItem[]) => void;
   onOpenPdf: (pdfUrl: string, title: string) => void;
+  onStartTest: (test: CourseTestItem, mode?: 'instructions' | 'solution') => void;
+  onOpenTestSeries: () => void;
   onSessionExpired?: (reason?: string) => void;
 }
 
@@ -40,6 +43,8 @@ export const CourseView: React.FC<CourseViewProps> = ({
   onBackToHome,
   onPlayVideo,
   onOpenPdf,
+  onStartTest,
+  onOpenTestSeries,
   onSessionExpired
 }) => {
   const [activeTab, setActiveTab] = useState<CourseTab>('content');
@@ -54,6 +59,7 @@ export const CourseView: React.FC<CourseViewProps> = ({
 
   const [extras, setExtras] = useState<CourseExtrasResponse | null>(null);
   const [extrasLoading, setExtrasLoading] = useState(false);
+  const [extrasAttempted, setExtrasAttempted] = useState(false);
 
   const currentFolder = navigationStack[navigationStack.length - 1];
 
@@ -105,6 +111,7 @@ export const CourseView: React.FC<CourseViewProps> = ({
 
   const fetchExtras = useCallback(async () => {
     setExtrasLoading(true);
+    setExtrasAttempted(true);
     try {
       const params = new URLSearchParams({ course_id: String(batch.id) });
       if (userId) params.set('user_id', userId);
@@ -130,6 +137,7 @@ export const CourseView: React.FC<CourseViewProps> = ({
   useEffect(() => {
     setNavigationStack([{ id: '-1', title: batch.title }]);
     setExtras(null);
+    setExtrasAttempted(false);
     setActiveTab('content');
   }, [batch.id, batch.title]);
 
@@ -139,10 +147,10 @@ export const CourseView: React.FC<CourseViewProps> = ({
   }, [fetchContents]);
 
   useEffect(() => {
-    if ((activeTab === 'live' || activeTab === 'test') && !extras && !extrasLoading) {
+    if ((activeTab === 'live' || activeTab === 'test') && !extras && !extrasAttempted && !extrasLoading) {
       fetchExtras();
     }
-  }, [activeTab, extras, extrasLoading, fetchExtras]);
+  }, [activeTab, extras, extrasAttempted, extrasLoading, fetchExtras]);
 
   const handleRefresh = () => {
     if (activeTab === 'content') {
@@ -744,81 +752,151 @@ export const CourseView: React.FC<CourseViewProps> = ({
               </div>
             ) : extras && extras.tests.length > 0 ? (
               <div>
-                <div className="flex items-center gap-2 mb-3 px-0.5">
-                  <Award className="w-4 h-4 text-blue-400" />
-                  <h2 className="text-sm font-semibold text-blue-400">
-                    Practice Tests ({extras.tests.length})
-                  </h2>
+                <div className="flex items-center justify-between gap-2 mb-3 px-0.5">
+                  <div className="flex items-center gap-2">
+                    <Award className="w-4 h-4 text-blue-400" />
+                    <h2 className="text-sm font-semibold text-blue-400">
+                      Batch Tests ({extras.tests.length})
+                    </h2>
+                  </div>
+                  <button
+                    onClick={onOpenTestSeries}
+                    className="text-xs font-semibold text-zinc-300 hover:text-white inline-flex items-center gap-1"
+                  >
+                    <span>All Test Series</span>
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
                 </div>
                 <div className="space-y-2.5">
-                  {extras.tests.map((test, idx) => (
-                    <div
-                      key={test.id + idx}
-                      className="bg-[#0d0f15] border border-white/[0.06] rounded-2xl p-4 flex items-center justify-between gap-3.5"
-                    >
-                      <div className="flex items-center gap-3.5 min-w-0">
-                        <div className="w-11 h-11 rounded-xl bg-blue-500/10 border border-blue-500/20 flex items-center justify-center shrink-0 text-blue-400">
-                          <Award className="w-5 h-5" />
-                        </div>
-                        <div className="min-w-0">
-                          <h3 className="text-sm font-semibold text-white truncate">
-                            {test.title}
-                          </h3>
-                          <p className="text-xs text-zinc-400 mt-0.5 tabular-nums">
-                            {[
-                              test.questions > 0 ? `${test.questions} Questions` : '',
-                              test.marks > 0 ? `${test.marks} Marks` : '',
-                              test.durationMins > 0 ? `${test.durationMins} mins` : ''
-                            ]
-                              .filter(Boolean)
-                              .join(' · ') || 'Class Test'}
-                          </p>
-                          {test.classTitle && (
-                            <p className="text-[11px] text-zinc-500 truncate mt-0.5">
-                              Lecture: {test.classTitle}
-                            </p>
-                          )}
-                        </div>
-                      </div>
-
-                      {test.classId && (
-                        <button
-                          onClick={() => {
-                            const matched = extras.recent.find((v) => v.id === test.classId);
-                            if (matched) {
-                              onPlayVideo(matched, extras.recent);
-                            } else if (test.classId) {
-                              const fallbackItem: ContentItem = {
-                                id: test.classId,
-                                course_id: String(batch.id),
-                                title: test.classTitle || test.title,
-                                material_type: 'VIDEO'
-                              };
-                              onPlayVideo(fallbackItem, [fallbackItem]);
-                            }
-                          }}
-                          className="px-3.5 py-2 rounded-xl bg-[#161923] hover:bg-[#1e2230] text-zinc-200 border border-white/10 text-xs font-semibold shrink-0"
+                  {(() => {
+                    const localList = loadLocalAttempts();
+                    return extras.tests.map((test, idx) => {
+                      const localAtt = localList.find((a) => a.seriesId === (test.seriesId || test.id));
+                      const isAttempted = Boolean(test.isAttempted || localAtt);
+                      const scoreText = localAtt
+                        ? `${localAtt.score}/${localAtt.totalMarks}`
+                        : test.bestScore !== null && test.bestScore !== undefined
+                        ? String(test.bestScore)
+                        : null;
+                      return (
+                        <div
+                          key={test.id + idx}
+                          className="bg-[#0d0f15] hover:bg-[#12151f] border border-white/[0.07] rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 transition-colors"
                         >
-                          Lecture
-                        </button>
-                      )}
-                    </div>
-                  ))}
+                          <div className="flex items-start gap-3.5 min-w-0 flex-1">
+                            <div
+                              className={`w-11 h-11 rounded-xl flex items-center justify-center shrink-0 border ${
+                                isAttempted
+                                  ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-400'
+                                  : 'bg-blue-500/10 border-blue-500/20 text-blue-400'
+                              }`}
+                            >
+                              <Award className="w-5 h-5" />
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <h3 className="text-sm font-semibold text-white leading-snug">
+                                  {test.title}
+                                </h3>
+                                {test.isFree && (
+                                  <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/25">
+                                    Free
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-xs text-zinc-400 mt-1 tabular-nums flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                                <span>
+                                  {[
+                                    test.questions > 0 ? `${test.questions} Qs` : '',
+                                    test.marks > 0 ? `${test.marks} Marks` : '',
+                                    test.durationMins > 0 ? `${test.durationMins} mins` : ''
+                                  ]
+                                    .filter(Boolean)
+                                    .join(' · ') || 'Practice Test'}
+                                </span>
+                                {scoreText && (
+                                  <span className="text-emerald-400 font-semibold">
+                                    Score: {scoreText}
+                                  </span>
+                                )}
+                              </p>
+                              {test.classTitle && (
+                                <p className="text-[11px] text-zinc-500 truncate mt-0.5">
+                                  Lecture: {test.classTitle}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2 self-end sm:self-center shrink-0">
+                            {test.classId && (
+                              <button
+                                onClick={() => {
+                                  const matched = extras.recent.find((v) => v.id === test.classId);
+                                  if (matched) {
+                                    onPlayVideo(matched, extras.recent);
+                                  } else if (test.classId) {
+                                    const fallbackItem: ContentItem = {
+                                      id: test.classId,
+                                      course_id: String(batch.id),
+                                      title: test.classTitle || test.title,
+                                      material_type: 'VIDEO'
+                                    };
+                                    onPlayVideo(fallbackItem, [fallbackItem]);
+                                  }
+                                }}
+                                className="px-3 py-2 rounded-xl bg-[#161923] hover:bg-[#1e2230] text-zinc-200 border border-white/10 text-xs font-semibold"
+                              >
+                                Lecture
+                              </button>
+                            )}
+                            <button
+                              onClick={() =>
+                                onStartTest({ ...test, courseId: String(batch.id) }, 'solution')
+                              }
+                              className="px-3 py-2 rounded-xl bg-[#161923] hover:bg-[#1e2230] text-zinc-200 border border-white/10 text-xs font-semibold inline-flex items-center gap-1.5"
+                            >
+                              <BookOpen className="w-3.5 h-3.5 text-blue-400" />
+                              <span>Solutions</span>
+                            </button>
+                            <button
+                              onClick={() =>
+                                onStartTest({ ...test, courseId: String(batch.id) }, 'instructions')
+                              }
+                              className="px-4 py-2 rounded-xl bg-white hover:bg-zinc-100 text-[#06070a] text-xs font-bold inline-flex items-center gap-1.5"
+                            >
+                              <Play className="w-3.5 h-3.5 fill-current" />
+                              <span>{isAttempted ? 'Reattempt' : 'Start Test'}</span>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    });
+                  })()}
                 </div>
               </div>
             ) : (
               <div className="flex flex-col items-center justify-center py-16 text-center bg-[#0d0f15] rounded-2xl border border-white/[0.07] p-6">
                 <Award className="w-8 h-8 text-blue-400/70 mb-3" />
-                <h3 className="text-white font-semibold text-base mb-1">No Tests Found</h3>
+                <h3 className="text-white font-semibold text-base mb-1">No Batch Tests Attached</h3>
                 <p className="text-zinc-400 text-xs max-w-xs mb-4">
-                  No class quizzes or test series are attached to this batch yet.
+                  This batch does not have linked quizzes yet, but you can attempt all Vidyagram Test Series, PYQs, Live Tests, Chapter & Sectional Tests.
                 </p>
-                <button
-                  onClick={() => setActiveTab('content')}
-                  className="px-4 py-2 rounded-xl bg-white text-[#07080c] text-xs font-bold"
-                >
-                  Browse Content
-                </button>
+                <div className="flex flex-wrap items-center justify-center gap-2.5">
+                  <button
+                    onClick={onOpenTestSeries}
+                    className="px-4 py-2 rounded-xl bg-white text-[#07080c] text-xs font-bold inline-flex items-center gap-1.5"
+                  >
+                    <Award className="w-3.5 h-3.5" />
+                    <span>Open Test Series</span>
+                  </button>
+                  <button
+                    onClick={() => setActiveTab('content')}
+                    className="px-4 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-zinc-200 border border-white/10 text-xs font-semibold"
+                  >
+                    Browse Content
+                  </button>
+                </div>
               </div>
             )}
           </div>

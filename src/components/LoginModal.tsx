@@ -10,10 +10,9 @@ import {
   Lock,
   KeyRound,
   Eye,
-  EyeOff,
-  Server
+  EyeOff
 } from 'lucide-react';
-import type { AuthStatusResponse, Batch, UserSession } from '../types.ts';
+import type { Batch, UserSession } from '../types.ts';
 import { APP_ICON } from '../utils/helpers.ts';
 
 interface LoginModalProps {
@@ -46,13 +45,11 @@ export const LoginModal: React.FC<LoginModalProps> = ({
   const [loginId, setLoginId] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
-  const [rememberMe, setRememberMe] = useState(true);
   const [preAuthToken, setPreAuthToken] = useState<string | null>(null);
   const [otp, setOtp] = useState('');
   const [loggingIn, setLoggingIn] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
-  const [connectedTo, setConnectedTo] = useState('https://www.vidyagram.online');
   const [status, setStatus] = useState<{ type: 'info' | 'success' | 'error'; msg: string } | null>(null);
 
   useEffect(() => {
@@ -60,12 +57,6 @@ export const LoginModal: React.FC<LoginModalProps> = ({
       setStatus(!session && notice ? { type: 'error', msg: notice } : null);
       setPreAuthToken(null);
       setOtp('');
-      fetch('/api/auth/status', { cache: 'no-store' })
-        .then((r) => (r.ok ? (r.json() as Promise<AuthStatusResponse>) : null))
-        .then((data) => {
-          if (data?.connectedTo) setConnectedTo(data.connectedTo);
-        })
-        .catch(() => {});
     }
   }, [isOpen, required, notice, session]);
 
@@ -91,8 +82,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         },
         body: JSON.stringify({
           loginId: trimmedId,
-          password,
-          rememberMe
+          password
         })
       });
 
@@ -175,8 +165,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         body: JSON.stringify({
           otp: cleanedOtp,
           preAuthToken,
-          loginId: loginId.trim(),
-          rememberMe
+          loginId: loginId.trim()
         })
       });
 
@@ -292,21 +281,11 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         </h2>
         <p className="text-xs text-zinc-400 mt-1">
           {session
-            ? 'This device stays logged in independently until it expires or you click Logout.'
+            ? 'This device stays permanently logged in until you click Logout.'
             : preAuthToken
             ? 'Your account requires a one-time verification code to finish signing in.'
             : 'Enter your Vidyagram ID (mobile or email) and password to unlock your own batches and lectures.'}
         </p>
-      </div>
-
-      <div className="mb-4 px-3 py-2 rounded-xl bg-[#131620] border border-white/[0.07] flex items-center justify-between gap-2 text-[11px]">
-        <div className="flex items-center gap-2 min-w-0">
-          <Server className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-          <span className="text-zinc-300 truncate">{connectedTo.replace(/^https?:\/\//, '')}</span>
-        </div>
-        <span className="text-emerald-400 font-semibold whitespace-nowrap shrink-0">
-          {session ? 'Signed In' : 'Connected'}
-        </span>
       </div>
 
       {status && (
@@ -343,24 +322,6 @@ export const LoginModal: React.FC<LoginModalProps> = ({
               <span className="text-zinc-400">Saved Batches</span>
               <span className="text-emerald-400 font-semibold">{enrolledCount}</span>
             </div>
-            <div className="flex items-center justify-between">
-              <span className="text-zinc-400">Session</span>
-              <span className="text-zinc-200 font-medium">
-                {session.rememberMe ? 'Remember Me (30 days)' : 'This session (24h)'}
-              </span>
-            </div>
-            {session.expiresAt && (
-              <div className="flex items-center justify-between">
-                <span className="text-zinc-400">Valid Until</span>
-                <span className="text-zinc-300">
-                  {new Date(session.expiresAt).toLocaleDateString(undefined, {
-                    day: 'numeric',
-                    month: 'short',
-                    year: 'numeric'
-                  })}
-                </span>
-              </div>
-            )}
           </div>
 
           <div className="flex flex-col sm:flex-row gap-2.5">
@@ -468,16 +429,6 @@ export const LoginModal: React.FC<LoginModalProps> = ({
               </button>
             </div>
           </div>
-
-          <label className="flex items-center gap-2.5 cursor-pointer select-none text-xs text-zinc-300">
-            <input
-              type="checkbox"
-              checked={rememberMe}
-              onChange={(e) => setRememberMe(e.target.checked)}
-              className="w-4 h-4 rounded border-white/20 bg-[#131620] text-blue-500 focus:ring-0 focus:ring-offset-0 accent-blue-500"
-            />
-            <span>Remember me on this device (30 days)</span>
-          </label>
 
           <button
             type="submit"

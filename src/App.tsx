@@ -13,7 +13,9 @@ import { PdfViewerModal } from './components/PdfViewerModal.tsx';
 import { TelegramModal } from './components/TelegramModal.tsx';
 import { AboutModal } from './components/AboutModal.tsx';
 import { LoginModal } from './components/LoginModal.tsx';
-import type { Batch, ContentItem, UserSession } from './types.ts';
+import { TestSeriesView } from './components/TestSeriesView.tsx';
+import { TestPlayerModal } from './components/TestPlayerModal.tsx';
+import type { Batch, ContentItem, UserSession, CourseTestItem } from './types.ts';
 
 const LEGACY_ENROLLED_STORAGE_KEY = 'l2rstudy_enrolled';
 const CATALOG_CACHE_KEY = 'l2rstudy_global_batch_catalog';
@@ -116,12 +118,20 @@ export default function App() {
   const [showTelegramModal, setShowTelegramModal] = useState<boolean>(false);
   const [showAboutModal, setShowAboutModal] = useState<boolean>(false);
   const [showLoginModal, setShowLoginModal] = useState<boolean>(false);
+  const [showTestSeries, setShowTestSeries] = useState<boolean>(false);
+  const [activeTest, setActiveTest] = useState<{
+    test: CourseTestItem;
+    mode: 'instructions' | 'solution';
+  } | null>(null);
+  const [attemptsVersion, setAttemptsVersion] = useState<number>(0);
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
 
   const handleSessionExpired = React.useCallback((reason?: string) => {
     setActiveVideo(null);
     setActivePdf(null);
     setActiveBatch(null);
+    setActiveTest(null);
+    setShowTestSeries(false);
     setShowLoginModal(false);
     setBatches([]);
     setBatchesError(null);
@@ -203,7 +213,7 @@ export default function App() {
     }
   }, [handleSessionExpired]);
 
-  // Check this device's 30-day HttpOnly session token on app startup
+  // Restore this device's permanent HttpOnly session on app startup
   useEffect(() => {
     let cancelled = false;
 
@@ -394,6 +404,8 @@ export default function App() {
     setActiveVideo(null);
     setActivePdf(null);
     setActiveBatch(null);
+    setActiveTest(null);
+    setShowTestSeries(false);
     setShowLoginModal(false);
     setBatches([]);
     setBatchesError(null);
@@ -549,16 +561,25 @@ export default function App() {
 
   return (
     <div className="min-h-screen w-full max-w-full overflow-x-clip flex flex-col font-sans page-bg text-zinc-100">
-      {!activeBatch && (
+      {!activeBatch && !showTestSeries && (
         <Navbar
           currentTab={currentTab}
           onSelectTab={(tab) => {
+            setShowTestSeries(false);
             setCurrentTab(tab);
             window.scrollTo({ top: 0, behavior: 'smooth' });
           }}
           enrolledCount={enrolledIds.length}
           totalBatchCount={batches.length}
-          onGoHome={handleBackToHome}
+          onGoHome={() => {
+            setShowTestSeries(false);
+            handleBackToHome();
+          }}
+          onOpenTestSeries={() => {
+            setActiveBatch(null);
+            setShowTestSeries(true);
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }}
           isInsideCourse={false}
           session={session}
           onOpenLoginModal={() => setShowLoginModal(true)}
@@ -567,12 +588,22 @@ export default function App() {
 
       <main
         className={
-          activeBatch
+          activeBatch || showTestSeries
             ? 'flex-1 w-full min-w-0 relative z-10 pb-16'
             : 'flex-1 w-full min-w-0 max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 pt-4 sm:pt-6 relative z-10 pb-16'
         }
       >
-        {activeBatch ? (
+        {showTestSeries ? (
+          <TestSeriesView
+            sessionId={session.sessionId}
+            onBackToHome={() => {
+              setShowTestSeries(false);
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+            onStartTest={(test, mode = 'instructions') => setActiveTest({ test, mode })}
+            attemptsVersion={attemptsVersion}
+          />
+        ) : activeBatch ? (
           <CourseView
             batch={activeBatch}
             userId={session.userId}
@@ -580,6 +611,12 @@ export default function App() {
             onBackToHome={handleBackToHome}
             onPlayVideo={handlePlayVideo}
             onOpenPdf={(url, title) => setActivePdf({ url, title })}
+            onStartTest={(test, mode = 'instructions') => setActiveTest({ test, mode })}
+            onOpenTestSeries={() => {
+              setActiveBatch(null);
+              setShowTestSeries(true);
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
             onSessionExpired={handleSessionExpired}
           />
         ) : (
@@ -723,6 +760,18 @@ export default function App() {
         />
       )}
 
+      {activeTest && (
+        <TestPlayerModal
+          key={`${activeTest.test.seriesId || activeTest.test.id}_${activeTest.mode}`}
+          test={activeTest.test}
+          initialMode={activeTest.mode}
+          sessionId={session.sessionId}
+          userId={session.userId}
+          onClose={() => setActiveTest(null)}
+          onAttemptSaved={() => setAttemptsVersion((v) => v + 1)}
+        />
+      )}
+
       <TelegramModal
         isOpen={showTelegramModal}
         onClose={() => setShowTelegramModal(false)}
@@ -750,6 +799,7 @@ export default function App() {
             <button
               onClick={() => {
                 setActiveBatch(null);
+                setShowTestSeries(false);
                 setCurrentTab('new');
                 window.scrollTo({ top: 0, behavior: 'smooth' });
               }}
@@ -760,6 +810,17 @@ export default function App() {
             <button
               onClick={() => {
                 setActiveBatch(null);
+                setShowTestSeries(true);
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              className="hover:text-zinc-200 transition-colors"
+            >
+              Test Series
+            </button>
+            <button
+              onClick={() => {
+                setActiveBatch(null);
+                setShowTestSeries(false);
                 setCurrentTab('wishlist');
                 window.scrollTo({ top: 0, behavior: 'smooth' });
               }}

@@ -60,9 +60,9 @@ function getPersistentSessionSecret(): string {
 
 const SESSION_COOKIE_NAME = 'l2r_remember_token';
 const DEVICE_COOKIE_NAME = 'l2r_device_id';
-const REMEMBER_ME_MAX_AGE_SECS = 30 * 24 * 60 * 60;
-const SHORT_SESSION_MAX_AGE_SECS = 24 * 60 * 60;
-const DEVICE_COOKIE_MAX_AGE_SECS = 365 * 24 * 60 * 60;
+// Chrome caps persistent cookie Max-Age at 400 days; we re-issue on every /api/auth/session check so it rolls forward permanently.
+const PERMANENT_COOKIE_MAX_AGE_SECS = 400 * 24 * 60 * 60;
+const DEVICE_COOKIE_MAX_AGE_SECS = 400 * 24 * 60 * 60;
 const SESSION_TOKEN_SECRET = getPersistentSessionSecret();
 
 const CRED_ENC_KEY = crypto
@@ -128,9 +128,10 @@ interface SessionRecord {
   token: string;
   encCreds?: string;
   enrolledIds: string[];
-  rememberMe: boolean;
+  permanent: boolean;
+  rememberMe?: boolean;
   createdAt: string;
-  expiresAt: string;
+  expiresAt?: string;
   lastActiveAt?: string;
 }
 
@@ -138,10 +139,13 @@ interface SessionJwtPayload {
   sub: string;
   sid: string;
   did: string;
-  rm: boolean;
+  perm?: boolean;
+  rm?: boolean;
   iat: number;
   exp: number;
 }
+
+type ReloginResult = 'ok' | 'auth_rejected' | 'transient_error';
 
 interface BatchVideoRecord {
   id: string;
@@ -251,15 +255,19 @@ function verifySessionJwt(token: string): SessionJwtPayload | null {
     const expBuf = Buffer.from(expectedSig, 'utf8');
     if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) return null;
     const payload = JSON.parse(base64UrlDecode(payloadB64)) as Partial<SessionJwtPayload>;
-    if (!payload.sub || !payload.sid || !payload.did || typeof payload.exp !== 'number') return null;
-    if (payload.exp <= Math.floor(Date.now() / 1000)) return null;
+    if (!payload.sub || !payload.sid || !payload.did) return null;
+    const isPermanent = payload.perm === true;
+    if (!isPermanent && (typeof payload.exp !== 'number' || payload.exp <= Math.floor(Date.now() / 1000))) {
+      return null;
+    }
     return {
       sub: String(payload.sub),
       sid: String(payload.sid),
       did: String(payload.did),
+      perm: isPermanent,
       rm: Boolean(payload.rm),
       iat: Number(payload.iat || 0),
-      exp: payload.exp
+      exp: Number(payload.exp || Math.floor(Date.now() / 1000) + PERMANENT_COOKIE_MAX_AGE_SECS)
     };
   } catch {
     return null;
@@ -288,34 +296,67 @@ function getOrCreateDeviceId(req: Request): string {
 
 function setSessionCookies(res: Response, session: SessionRecord) {
   const nowSec = Math.floor(Date.now() / 1000);
-  const expMs = Date.parse(session.expiresAt);
-  const expSec = Number.isNaN(expMs)
-    ? nowSec + (session.rememberMe ? REMEMBER_ME_MAX_AGE_SECS : SHORT_SESSION_MAX_AGE_SECS)
-    : Math.floor(expMs / 1000);
+  const expSec = nowSec + PERMANENT_COOKIE_MAX_AGE_SECS;
   const jwt = signSessionJwt({
     sub: session.userId,
     sid: session.sessionId,
     did: session.deviceId,
-    rm: session.rememberMe,
+    perm: true,
     iat: nowSec,
     exp: expSec
   });
-  appendHttpOnlyCookie(res, SESSION_COOKIE_NAME, jwt, session.rememberMe ? Math.max(0, expSec - nowSec) : undefined);
+  appendHttpOnlyCookie(res, SESSION_COOKIE_NAME, jwt, PERMANENT_COOKIE_MAX_AGE_SECS);
   appendHttpOnlyCookie(res, DEVICE_COOKIE_NAME, session.deviceId, DEVICE_COOKIE_MAX_AGE_SECS);
+}
+
+function ensurePermanentSession(session: SessionRecord): boolean {
+  let changed = false;
+  if (session.permanent !== true) {
+    session.permanent = true;
+    changed = true;
+  }
+  if ('rememberMe' in session) {
+    delete session.rememberMe;
+    changed = true;
+  }
+  if ('expiresAt' in session) {
+    delete session.expiresAt;
+    changed = true;
+  }
+  return changed;
 }
 
 function loadUserStore(): PersistedUserStore {
   try {
     if (fs.existsSync(USER_STORE_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(USER_STORE_FILE, 'utf8')) as Partial<PersistedUserStore>;
-      return {
-        sessions: parsed.sessions && typeof parsed.sessions === 'object' ? parsed.sessions : {},
+      const loadedSessions = parsed.sessions && typeof parsed.sessions === 'object' ? parsed.sessions : {};
+      let migrated = false;
+      for (const [sid, sess] of Object.entries(loadedSessions)) {
+        if (!sess || typeof sess !== 'object') {
+          delete loadedSessions[sid];
+          migrated = true;
+          continue;
+        }
+        if (ensurePermanentSession(sess)) migrated = true;
+      }
+      const store: PersistedUserStore = {
+        sessions: loadedSessions,
         enrolledByUser: parsed.enrolledByUser && typeof parsed.enrolledByUser === 'object' ? parsed.enrolledByUser : {},
         batchCatalog: parsed.batchCatalog && typeof parsed.batchCatalog === 'object' ? parsed.batchCatalog : {},
         batchUsers: parsed.batchUsers && typeof parsed.batchUsers === 'object' ? parsed.batchUsers : {},
         userBatches: parsed.userBatches && typeof parsed.userBatches === 'object' ? parsed.userBatches : {},
         batchVideos: parsed.batchVideos && typeof parsed.batchVideos === 'object' ? parsed.batchVideos : {}
       };
+      if (migrated) {
+        try {
+          ensureDataDir();
+          const tmpFile = `${USER_STORE_FILE}.tmp`;
+          fs.writeFileSync(tmpFile, JSON.stringify(store, null, 2), 'utf8');
+          fs.renameSync(tmpFile, USER_STORE_FILE);
+        } catch {}
+      }
+      return store;
     }
   } catch (err) {
     console.warn('Could not load session store:', (err as Error).message);
@@ -328,21 +369,16 @@ const userStore: PersistedUserStore = loadUserStore();
 function saveUserStore() {
   try {
     ensureDataDir();
-    fs.writeFileSync(USER_STORE_FILE, JSON.stringify(userStore, null, 2), 'utf8');
+    const tmpFile = `${USER_STORE_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(userStore, null, 2), 'utf8');
+    fs.renameSync(tmpFile, USER_STORE_FILE);
   } catch (err) {
     console.warn('Could not persist session store:', (err as Error).message);
   }
 }
 
-function isSessionExpired(session: SessionRecord): boolean {
-  if (!session.expiresAt) return false;
-  const expMs = Date.parse(session.expiresAt);
-  return !Number.isNaN(expMs) && expMs <= Date.now();
-}
-
-function extendSessionExpiry(session: SessionRecord) {
-  const ttlMs = (session.rememberMe ? REMEMBER_ME_MAX_AGE_SECS : SHORT_SESSION_MAX_AGE_SECS) * 1000;
-  session.expiresAt = new Date(Date.now() + ttlMs).toISOString();
+function touchSessionActivity(session: SessionRecord) {
+  ensurePermanentSession(session);
   session.lastActiveAt = new Date().toISOString();
 }
 
@@ -351,7 +387,7 @@ const playbackCache = new Map<
   string,
   { streamUrl: string; streamType: 'hls' | 'mp4'; title: string; batchId: string; videoId: string; expiresAtMs: number }
 >();
-const reloginInFlight = new Map<string, Promise<boolean>>();
+const reloginInFlight = new Map<string, Promise<ReloginResult>>();
 
 function clearSessionCaches(sessionId: string) {
   if (sessionId) myCoursesCache.delete(sessionId);
@@ -372,9 +408,7 @@ function pruneExpiredSessions() {
       changed = true;
       continue;
     }
-    if (isSessionExpired(sess) && !sess.encCreds) {
-      delete userStore.sessions[sid];
-      clearSessionCaches(sid);
+    if (ensurePermanentSession(sess)) {
       changed = true;
     }
   }
@@ -383,7 +417,7 @@ function pruneExpiredSessions() {
 
 function resolveSessionDetailsFromReq(req: Request): {
   session: SessionRecord | null;
-  reason: 'ok' | 'missing' | 'expired' | 'invalid';
+  reason: 'ok' | 'missing' | 'invalid';
 } {
   const cookies = parseCookies(req);
   const cookieToken = String(cookies[SESSION_COOKIE_NAME] || '').trim();
@@ -396,11 +430,7 @@ function resolveSessionDetailsFromReq(req: Request): {
       if (stored.userId !== payload.sub || (stored.deviceId && stored.deviceId !== payload.did)) {
         return { session: null, reason: 'invalid' };
       }
-      if (isSessionExpired(stored)) {
-        if (stored.encCreds) return { session: stored, reason: 'expired' };
-        invalidateSession(stored);
-        return { session: null, reason: 'expired' };
-      }
+      if (ensurePermanentSession(stored)) saveUserStore();
       return { session: stored, reason: 'ok' };
     }
   }
@@ -411,12 +441,8 @@ function resolveSessionDetailsFromReq(req: Request): {
     const payload = verifySessionJwt(bearerToken);
     if (payload) {
       const stored = userStore.sessions[payload.sid];
-      if (!stored || stored.userId !== payload.sub) return { session: null, reason: 'expired' };
-      if (isSessionExpired(stored)) {
-        if (stored.encCreds) return { session: stored, reason: 'expired' };
-        invalidateSession(stored);
-        return { session: null, reason: 'expired' };
-      }
+      if (!stored || stored.userId !== payload.sub) return { session: null, reason: 'invalid' };
+      if (ensurePermanentSession(stored)) saveUserStore();
       return { session: stored, reason: 'ok' };
     }
   }
@@ -431,11 +457,7 @@ function resolveSessionDetailsFromReq(req: Request): {
 
   const stored = userStore.sessions[sessionId];
   if (!stored) return { session: null, reason: 'invalid' };
-  if (isSessionExpired(stored)) {
-    if (stored.encCreds) return { session: stored, reason: 'expired' };
-    invalidateSession(stored);
-    return { session: null, reason: 'expired' };
-  }
+  if (ensurePermanentSession(stored)) saveUserStore();
   return { session: stored, reason: 'ok' };
 }
 
@@ -451,9 +473,7 @@ function serializePublicSession(session: SessionRecord) {
     loginId: session.loginId,
     firstName: session.firstName,
     syncedAt: session.createdAt,
-    expiresAt: session.expiresAt,
-    rememberMe: Boolean(session.rememberMe),
-    autoReloginEnabled: Boolean(session.encCreds)
+    permanent: true
   };
 }
 
@@ -733,7 +753,6 @@ function findActiveBatchMemberSessions(batchId: string, excludeSessionId: string
   const fallback: SessionRecord[] = [];
   for (const sess of Object.values(userStore.sessions)) {
     if (!sess || sess.sessionId === excludeSessionId || !sess.token) continue;
-    if (isSessionExpired(sess) && !sess.encCreds) continue;
     if (memberIds.has(sess.userId)) primary.push(sess);
     else fallback.push(sess);
   }
@@ -761,14 +780,14 @@ function isUpstreamUnauthorized(
   return /session has been terminated|session expired|invalid token|unauthorized/i.test(text);
 }
 
-async function reloginSessionWithStoredCreds(session: SessionRecord): Promise<boolean> {
+async function reloginSessionWithStoredCreds(session: SessionRecord): Promise<ReloginResult> {
   const creds = decryptCredentials(session.encCreds);
-  if (!creds) return false;
+  if (!creds) return 'transient_error';
 
   const existing = reloginInFlight.get(session.sessionId);
   if (existing) return existing;
 
-  const task = (async () => {
+  const task: Promise<ReloginResult> = (async (): Promise<ReloginResult> => {
     try {
       const upstream = await fetchWith503Retry(
         `${VIDYAGRAM_API_BASE}/users/login`,
@@ -784,27 +803,39 @@ async function reloginSessionWithStoredCreds(session: SessionRecord): Promise<bo
         },
         { timeoutMs: 12000, maxRetries: 2, label: 'vidyagram/auto_relogin', logTextBody: false }
       );
+      if (upstream.status === 503 || upstream.status >= 500) return 'transient_error';
       const json = (await upstream.json().catch(() => null)) as {
         state?: number;
+        msg?: string;
+        message?: string;
         data?: Record<string, unknown> | null;
       } | null;
-      const innerData = json?.data && typeof json.data === 'object' ? json.data : null;
-      const stateNum = Number(json?.state ?? upstream.status);
-      if (!upstream.ok || stateNum !== 200 || !innerData || innerData.requiresOtp) return false;
+      if (!json) return 'transient_error';
+      const innerData = json.data && typeof json.data === 'object' ? json.data : null;
+      const stateNum = Number(json.state ?? upstream.status);
+      if (innerData?.requiresOtp) return 'auth_rejected';
+      if (upstream.status === 401 || stateNum === 401) return 'auth_rejected';
+      if (!upstream.ok || stateNum !== 200 || !innerData) {
+        const msgText = String(json.msg || json.message || '');
+        if (/invalid|wrong|incorrect|password|not found|blocked|disabled/i.test(msgText)) {
+          return 'auth_rejected';
+        }
+        return 'transient_error';
+      }
 
       const newToken = String(innerData.token || innerData.accessToken || innerData.access_token || '').trim();
-      if (!newToken) return false;
+      if (!newToken) return 'transient_error';
 
       session.token = newToken;
       if (innerData.first_name || innerData.firstName || innerData.name) {
         session.firstName = String(innerData.first_name || innerData.firstName || innerData.name).trim();
       }
-      extendSessionExpiry(session);
+      touchSessionActivity(session);
       userStore.sessions[session.sessionId] = session;
       saveUserStore();
-      return true;
+      return 'ok';
     } catch {
-      return false;
+      return 'transient_error';
     }
   })().finally(() => {
     reloginInFlight.delete(session.sessionId);
@@ -814,8 +845,8 @@ async function reloginSessionWithStoredCreds(session: SessionRecord): Promise<bo
   return task;
 }
 
-async function tryRefreshSessionToken(session: SessionRecord, force = false): Promise<boolean> {
-  if (!force && session.token && !isTokenNearExpiry(session.token)) return true;
+async function tryRefreshSessionToken(session: SessionRecord, force = false): Promise<ReloginResult> {
+  if (!force && session.token && !isTokenNearExpiry(session.token)) return 'ok';
 
   if (session.token) {
     try {
@@ -833,24 +864,27 @@ async function tryRefreshSessionToken(session: SessionRecord, force = false): Pr
         const newToken = String(parsed?.data?.token || '').trim();
         if (newToken) {
           session.token = newToken;
-          extendSessionExpiry(session);
+          touchSessionActivity(session);
           saveUserStore();
-          return true;
+          return 'ok';
         }
       }
     } catch {}
   }
 
   const relogged = await reloginSessionWithStoredCreds(session);
-  if (relogged) return true;
+  if (relogged === 'ok') return 'ok';
+  if (relogged === 'auth_rejected') {
+    invalidateSession(session);
+    return 'auth_rejected';
+  }
 
-  if (!force && session.token) return true;
-  invalidateSession(session);
-  return false;
+  if (!force && session.token) return 'ok';
+  return 'transient_error';
 }
 
 async function refreshSessionTokenIfNeeded(session: SessionRecord): Promise<boolean> {
-  return tryRefreshSessionToken(session, false);
+  return (await tryRefreshSessionToken(session, false)) !== 'auth_rejected';
 }
 
 async function fetchVidyagramWith401Retry(
@@ -865,7 +899,7 @@ async function fetchVidyagramWith401Retry(
       await res.body?.cancel();
     } catch {}
     const refreshed = await tryRefreshSessionToken(session, true);
-    if (refreshed) {
+    if (refreshed === 'ok') {
       res = await fetchWith503Retry(url, buildInit(buildAuthHeaders(session)), options);
     }
   }
@@ -1115,9 +1149,8 @@ function createUserSession(params: {
   loginId: string;
   password?: string;
   deviceId: string;
-  rememberMe: boolean;
 }): SessionRecord | null {
-  const { userData, loginId, password, deviceId, rememberMe } = params;
+  const { userData, loginId, password, deviceId } = params;
   const token = String(userData.token || userData.accessToken || userData.access_token || '').trim();
   if (!token) return null;
 
@@ -1140,9 +1173,7 @@ function createUserSession(params: {
 
   const encCreds = password ? encryptCredentials({ loginId, password }) : existingEncCreds;
   const sessionId = crypto.randomUUID();
-  const nowMs = Date.now();
-  const nowIso = new Date(nowMs).toISOString();
-  const expiresAt = new Date(nowMs + (rememberMe ? REMEMBER_ME_MAX_AGE_SECS : SHORT_SESSION_MAX_AGE_SECS) * 1000).toISOString();
+  const nowIso = new Date().toISOString();
 
   const session: SessionRecord = {
     sessionId,
@@ -1153,9 +1184,8 @@ function createUserSession(params: {
     token,
     ...(encCreds ? { encCreds } : {}),
     enrolledIds: userStore.enrolledByUser[userId] || [],
-    rememberMe,
+    permanent: true,
     createdAt: nowIso,
-    expiresAt,
     lastActiveAt: nowIso
   };
   userStore.sessions[sessionId] = session;
@@ -1173,7 +1203,6 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
   const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
   const rawLoginId = String(body.loginId || body.email || body.mobile || body.userId || '').trim();
   const password = String(body.password || '');
-  const rememberMe = body.rememberMe !== false;
 
   if (!rawLoginId || !password) {
     return res.status(400).json({ success: false, msg: 'Vidyagram ID and password are required.' });
@@ -1223,7 +1252,7 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
     }
 
     const deviceId = getOrCreateDeviceId(req);
-    const session = createUserSession({ userData: innerData, loginId: normalizedId, password, deviceId, rememberMe });
+    const session = createUserSession({ userData: innerData, loginId: normalizedId, password, deviceId });
     if (!session) return res.status(502).json({ success: false, msg: 'No auth token returned.' });
 
     enrollUserInGlobalCatalog(session.userId);
@@ -1239,7 +1268,6 @@ app.post('/api/auth/verify_otp', async (req: Request, res: Response) => {
   const otp = String(body.otp || '').trim();
   const preAuthToken = String(body.preAuthToken || '').trim();
   const loginId = String(body.loginId || '').trim();
-  const rememberMe = body.rememberMe !== false;
 
   if (!otp || !preAuthToken) return res.status(400).json({ success: false, msg: 'OTP and pre-auth token are required.' });
 
@@ -1255,7 +1283,7 @@ app.post('/api/auth/verify_otp', async (req: Request, res: Response) => {
     if (!upstream.ok || !json?.data) return res.status(401).json({ success: false, msg: json?.msg || 'Wrong OTP.' });
 
     const deviceId = getOrCreateDeviceId(req);
-    const session = createUserSession({ userData: json.data, loginId: loginId || 'Vidyagram User', deviceId, rememberMe });
+    const session = createUserSession({ userData: json.data, loginId: loginId || 'Vidyagram User', deviceId });
     if (!session) return res.status(502).json({ success: false, msg: 'No auth token returned.' });
 
     enrollUserInGlobalCatalog(session.userId);
@@ -1270,15 +1298,16 @@ app.get('/api/auth/session', async (req: Request, res: Response) => {
   const { session, reason } = resolveSessionDetailsFromReq(req);
   if (!session) {
     if (reason === 'invalid') clearSessionCookie(res);
-    return res.status(401).json({ success: false, authenticated: false, sessionExpired: reason === 'expired' || reason === 'invalid', reason });
+    return res.status(401).json({ success: false, authenticated: false, sessionExpired: reason === 'invalid', reason });
   }
 
-  const valid = await tryRefreshSessionToken(session, reason === 'expired');
-  if (!valid) {
+  const refreshState = await tryRefreshSessionToken(session, false);
+  if (refreshState === 'auth_rejected') {
     clearSessionCookie(res);
-    return res.status(401).json({ success: false, authenticated: false, sessionExpired: true, reason: 'expired', msg: 'Session expired. Please sign in again.' });
+    return res.status(401).json({ success: false, authenticated: false, sessionExpired: true, reason: 'expired', msg: 'Vidyagram rejected your saved login. Please sign in again.' });
   }
 
+  // Always roll the permanent HttpOnly cookie window forward on session restore
   setSessionCookies(res, session);
 
   try {
@@ -1290,11 +1319,11 @@ app.get('/api/auth/session', async (req: Request, res: Response) => {
     );
     const checkJson = await checkRes.json().catch(() => null);
     if (isUpstreamUnauthorized(checkRes.status, checkJson as { state?: unknown; msg?: string; message?: string } | null)) {
-      const relogged = await reloginSessionWithStoredCreds(session);
-      if (!relogged) {
+      const relogState = await reloginSessionWithStoredCreds(session);
+      if (relogState === 'auth_rejected') {
         invalidateSession(session);
         clearSessionCookie(res);
-        return res.status(401).json({ success: false, authenticated: false, sessionExpired: true, reason: 'expired', msg: 'Session terminated.' });
+        return res.status(401).json({ success: false, authenticated: false, sessionExpired: true, reason: 'expired', msg: 'Vidyagram rejected your saved login. Please sign in again.' });
       }
     } else if (checkRes.ok && checkJson) {
       const batches = extractMyCourses(checkJson);
@@ -1304,7 +1333,7 @@ app.get('/api/auth/session', async (req: Request, res: Response) => {
   } catch {}
 
   enrollUserInGlobalCatalog(session.userId);
-  session.lastActiveAt = new Date().toISOString();
+  touchSessionActivity(session);
   saveUserStore();
 
   const cachedGlobal = myCoursesCache.get(session.sessionId)?.batches || [];
@@ -1354,10 +1383,10 @@ app.get('/api/batches', async (req: Request, res: Response) => {
     return res.status(401).json({ sessionExpired: true, error: 'Please sign in first.' });
   }
 
-  const valid = await tryRefreshSessionToken(session, reason === 'expired');
-  if (!valid) {
+  const refreshState = await tryRefreshSessionToken(session, false);
+  if (refreshState === 'auth_rejected') {
     clearSessionCookie(res);
-    return res.status(401).json({ sessionExpired: true, error: 'Session expired.' });
+    return res.status(401).json({ sessionExpired: true, error: 'Vidyagram rejected your saved login. Please sign in again.' });
   }
 
   const forceRefresh = req.query.force === '1';
@@ -1384,11 +1413,15 @@ app.get('/api/batches', async (req: Request, res: Response) => {
 
     let json = await upstream.json().catch(() => null);
     if (isUpstreamUnauthorized(upstream.status, json as { state?: unknown; msg?: string; message?: string } | null)) {
-      const relogged = await reloginSessionWithStoredCreds(session);
-      if (!relogged) {
+      const relogState = await reloginSessionWithStoredCreds(session);
+      if (relogState === 'auth_rejected') {
         invalidateSession(session);
         clearSessionCookie(res);
-        return res.status(401).json({ sessionExpired: true, error: 'Session terminated.' });
+        return res.status(401).json({ sessionExpired: true, error: 'Vidyagram rejected your saved login. Please sign in again.' });
+      }
+      if (relogState === 'transient_error') {
+        if (permanentFallback.length > 0) return res.json({ new: permanentFallback, total: permanentFallback.length, stale: true });
+        return res.status(503).json({ error: 'Vidyagram is temporarily unreachable. Please retry.' });
       }
       upstream = await fetchWith503Retry(
         `${VIDYAGRAM_API_BASE}/courses/my-courses`,
@@ -1565,10 +1598,13 @@ async function fetchTopicAndSectionContents(
     } | null;
 
     if (isUpstreamUnauthorized(classesRes.status, classesJson)) {
-      const relogged = await reloginSessionWithStoredCreds(session);
-      if (!relogged) {
+      const relogState = await reloginSessionWithStoredCreds(session);
+      if (relogState === 'auth_rejected') {
         invalidateSession(session);
-        return { items: [], errorStatus: 401, errorMsg: classesJson?.msg || classesJson?.message || 'Session terminated.' };
+        return { items: [], errorStatus: 401, errorMsg: classesJson?.msg || classesJson?.message || 'Vidyagram rejected your saved login.' };
+      }
+      if (relogState === 'transient_error') {
+        return { items: [], errorStatus: 503, errorMsg: 'Vidyagram is temporarily unreachable. Please retry.' };
       }
     }
 
@@ -1632,10 +1668,13 @@ async function fetchTopicAndSectionContents(
   } | null;
 
   if (isUpstreamUnauthorized(tsRes.status, tsJson)) {
-    const relogged = await reloginSessionWithStoredCreds(session);
-    if (!relogged) {
+    const relogState = await reloginSessionWithStoredCreds(session);
+    if (relogState === 'auth_rejected') {
       invalidateSession(session);
-      return { items: [], errorStatus: 401, errorMsg: tsJson?.msg || tsJson?.message || 'Session terminated.' };
+      return { items: [], errorStatus: 401, errorMsg: tsJson?.msg || tsJson?.message || 'Vidyagram rejected your saved login.' };
+    }
+    if (relogState === 'transient_error') {
+      return { items: [], errorStatus: 503, errorMsg: 'Vidyagram is temporarily unreachable. Please retry.' };
     }
   }
 
@@ -1733,10 +1772,10 @@ app.get(['/api/folder_contents', '/get/folder_contentsv3'], async (req: Request,
     if (reason === 'invalid') clearSessionCookie(res);
     return res.status(401).json({ status: 401, sessionExpired: true, error: 'Please sign in first.' });
   }
-  const valid = await tryRefreshSessionToken(session, reason === 'expired');
-  if (!valid) {
+  const refreshState = await tryRefreshSessionToken(session, false);
+  if (refreshState === 'auth_rejected') {
     clearSessionCookie(res);
-    return res.status(401).json({ status: 401, sessionExpired: true, error: 'Session expired.' });
+    return res.status(401).json({ status: 401, sessionExpired: true, error: 'Vidyagram rejected your saved login.' });
   }
 
   const courseId = String(req.query.course_id || req.query.batch_id || req.query.id || '').trim();
@@ -1803,11 +1842,14 @@ app.get(['/api/folder_contents', '/get/folder_contentsv3'], async (req: Request,
     } | null;
 
     if (isUpstreamUnauthorized(upstream.status, json)) {
-      const relogged = await reloginSessionWithStoredCreds(session);
-      if (!relogged) {
+      const relogState = await reloginSessionWithStoredCreds(session);
+      if (relogState === 'auth_rejected') {
         invalidateSession(session);
         clearSessionCookie(res);
-        return res.status(401).json({ status: 401, sessionExpired: true, error: json?.msg || json?.message || 'Session terminated.' });
+        return res.status(401).json({ status: 401, sessionExpired: true, error: json?.msg || json?.message || 'Vidyagram rejected your saved login.' });
+      }
+      if (relogState === 'transient_error') {
+        return res.status(503).json({ status: 503, error: 'Vidyagram is temporarily unreachable. Please retry.' });
       }
     }
 
@@ -1857,10 +1899,10 @@ app.get(['/api/folder_contents', '/get/folder_contentsv3'], async (req: Request,
 });
 
 app.get('/api/course_extras', async (req: Request, res: Response) => {
-  const { session, reason } = resolveSessionDetailsFromReq(req);
+  const { session } = resolveSessionDetailsFromReq(req);
   if (!session) return res.status(401).json({ live: [], recent: [], tests: [], sessionExpired: true, error: 'Login required.' });
-  const valid = await tryRefreshSessionToken(session, reason === 'expired');
-  if (!valid) return res.status(401).json({ live: [], recent: [], tests: [], sessionExpired: true, error: 'Session expired.' });
+  const refreshState = await tryRefreshSessionToken(session, false);
+  if (refreshState === 'auth_rejected') return res.status(401).json({ live: [], recent: [], tests: [], sessionExpired: true, error: 'Vidyagram rejected your saved login.' });
 
   const courseId = String(req.query.course_id || req.query.batch_id || req.query.id || '').trim();
   if (!courseId) return res.status(400).json({ live: [], recent: [], tests: [], error: 'course_id is required' });
@@ -1877,7 +1919,8 @@ app.get('/api/course_extras', async (req: Request, res: Response) => {
 
     if (todayRes?.status === 401 || prevRes?.status === 401 || testsRes?.status === 401) {
       const refreshed = await tryRefreshSessionToken(session, true);
-      if (!refreshed) return res.status(401).json({ live: [], recent: [], tests: [], sessionExpired: true, error: 'Session terminated.' });
+      if (refreshed === 'auth_rejected') return res.status(401).json({ live: [], recent: [], tests: [], sessionExpired: true, error: 'Vidyagram rejected your saved login.' });
+      if (refreshed === 'transient_error') return res.status(503).json({ live: [], recent: [], tests: [], error: 'Vidyagram is temporarily unreachable. Please retry.' });
     }
 
     const live: unknown[] = [];
@@ -1902,24 +1945,1059 @@ app.get('/api/course_extras', async (req: Request, res: Response) => {
       collectClasses(pj?.data?.classes || pj?.classes || [], false);
     }
 
-    const tests: Array<{ id: string; title: string; questions: number; marks: number; durationMins: number; classTitle?: string; classId?: string }> = [];
+    const tests: Array<{
+      id: string;
+      seriesId: string;
+      title: string;
+      questions: number;
+      marks: number;
+      negativeMarks: number;
+      durationMins: number;
+      isFree?: boolean;
+      isAttempted?: boolean;
+      attemptedCount?: number;
+      maxAttemptLimit?: number;
+      isPause?: boolean;
+      bestScore?: number | null;
+      score?: number | null;
+      customTag?: string;
+      testType?: string;
+      liveFrom?: string;
+      liveTo?: string;
+      classTitle?: string;
+      classId?: string;
+      languages?: string[];
+    }> = [];
     if (testsRes?.ok) {
-      const testsJson = (await testsRes.json().catch(() => null)) as { data?: Array<Record<string, unknown>> | { series?: Array<Record<string, unknown>>; tests?: Array<Record<string, unknown>> } } | null;
-      const rawTests = Array.isArray(testsJson?.data)
-        ? testsJson.data
-        : (testsJson?.data as { series?: Array<Record<string, unknown>>; tests?: Array<Record<string, unknown>> } | undefined)?.series ||
-          (testsJson?.data as { tests?: Array<Record<string, unknown>> } | undefined)?.tests ||
-          [];
+      const testsJson = (await testsRes.json().catch(() => null)) as {
+        data?:
+          | Array<Record<string, unknown>>
+          | {
+              series?: Array<Record<string, unknown>>;
+              tests?: Array<Record<string, unknown>>;
+              freeTests?: Array<Record<string, unknown>>;
+              all?: Array<Record<string, unknown>>;
+            };
+        series?: Array<Record<string, unknown>>;
+        tests?: Array<Record<string, unknown>>;
+      } | null;
+      const d = testsJson?.data;
+      const rawTests = Array.isArray(d)
+        ? d
+        : [
+            ...(Array.isArray(d?.series) ? d.series : []),
+            ...(Array.isArray(d?.tests) ? d.tests : []),
+            ...(Array.isArray(d?.freeTests) ? d.freeTests : []),
+            ...(Array.isArray(d?.all) ? d.all : []),
+            ...(Array.isArray(testsJson?.series) ? testsJson.series : []),
+            ...(Array.isArray(testsJson?.tests) ? testsJson.tests : [])
+          ];
+      const seenTestIds = new Set<string>();
       for (const t of rawTests) {
-        const tid = String(t.seriesId || t.id || t._id || '').trim();
-        if (!tid) continue;
-        tests.push({ id: tid, title: String(t.title || t.series_name || t.name || 'Practice Test'), questions: Number(t.totalQuestions || t.questions || t.questionCount || 0), marks: Number(t.totalMarks || t.marks || 0), durationMins: Number(t.duration || t.durationMins || t.time || 0), classTitle: t.classTitle ? String(t.classTitle) : undefined, classId: t.classId ? String(t.classId) : undefined });
+        if (!t || typeof t !== 'object') continue;
+        const inner = (t.series && typeof t.series === 'object' ? t.series : t) as Record<string, unknown>;
+        const tid = String(inner.seriesId || inner.series_id || inner._id || inner.id || t.seriesId || t.id || t._id || '').trim();
+        if (!tid || seenTestIds.has(tid)) continue;
+        seenTestIds.add(tid);
+        tests.push({
+          id: tid,
+          seriesId: tid,
+          title: String(inner.series_name || inner.title || inner.name || t.title || 'Practice Test').trim(),
+          questions: Number(inner.totalQuestion ?? inner.totalquestion ?? inner.totalQuestions ?? inner.questions ?? inner.questionCount ?? 0) || 0,
+          marks: Number(inner.marks ?? inner.totalMarks ?? inner.positive_marks ?? 0) || 0,
+          negativeMarks: Number(inner.negativeMarks ?? inner.negative_marks ?? 0) || 0,
+          durationMins: Number(inner.series_time ?? inner.duration ?? inner.durationMins ?? inner.time ?? 0) || 0,
+          isFree: Boolean(inner.isFree ?? inner.is_free ?? t.isFree ?? true),
+          isAttempted: Boolean(inner.is_attempted ?? inner.isAttempted ?? (inner.attempted_count && Number(inner.attempted_count) > 0)),
+          attemptedCount: Number(inner.attempted_count ?? inner.attemptedCount ?? 0) || 0,
+          maxAttemptLimit: Number(inner.max_attempted_limit ?? inner.maxAttemptLimit ?? 0) || 0,
+          isPause: Boolean(inner.is_pause ?? inner.isPause ?? false),
+          bestScore: typeof inner.bestScore === 'number' ? inner.bestScore : null,
+          score: typeof inner.score === 'number' ? inner.score : null,
+          customTag: inner.customTag ? String(inner.customTag) : undefined,
+          testType: String(inner.main_tab || inner.test_type || 'test-series'),
+          liveFrom: inner.live_from_date ? String(inner.live_from_date) : undefined,
+          liveTo: inner.live_to_date ? String(inner.live_to_date) : undefined,
+          classTitle: t.classTitle ? String(t.classTitle) : undefined,
+          classId: t.classId ? String(t.classId) : undefined,
+          languages: Array.isArray(inner.languages)
+            ? inner.languages.map(String)
+            : inner.is_bi_langual
+            ? ['en', 'hi']
+            : ['en']
+        });
       }
     }
 
     return res.json({ live, recent: recent.slice(0, 30), tests });
   } catch {
     return res.json({ live: [], recent: [], tests: [] });
+  }
+});
+
+// ==================== TEST SERIES PROXY ROUTES ====================
+
+function resolveOptionalTestSession(req: Request): SessionRecord | null {
+  try {
+    return resolveSessionFromReq(req);
+  } catch {
+    return null;
+  }
+}
+
+async function fetchTestUpstream(
+  session: SessionRecord | null,
+  url: string,
+  buildInit: (headers: Record<string, string>) => RequestInit,
+  options: { timeoutMs?: number; maxRetries?: number; label?: string } = {}
+): Promise<globalThis.Response> {
+  if (session?.token) {
+    return fetchVidyagramWith401Retry(session, url, buildInit, { ...options, logTextBody: false });
+  }
+  return fetchWith503Retry(url, buildInit({ ...UPSTREAM_HEADERS }), { ...options, logTextBody: false });
+}
+
+function normalizeSeriesItem(raw: Record<string, unknown>, fallbackType = 'test-series') {
+  const s = (raw.series && typeof raw.series === 'object' ? raw.series : raw) as Record<string, unknown>;
+  const id = String(s._id || s.id || s.seriesId || s.series_id || '').trim();
+  if (!id) return null;
+  const negRaw = Number(s.negativeMarks ?? s.negative_marks ?? 0) || 0;
+  const marks = Number(s.marks ?? s.totalMarks ?? 0) || 0;
+  const questions = Number(s.totalQuestion ?? s.totalquestion ?? s.totalQuestions ?? s.questions ?? s.questionCount ?? 0) || 0;
+  const durationMins = Number(s.series_time ?? s.duration ?? s.durationMins ?? s.minutes ?? 0) || 0;
+  const mainCat = s.mainCategory && typeof s.mainCategory === 'object'
+    ? String((s.mainCategory as Record<string, unknown>).mainCategoryName || (s.mainCategory as Record<string, unknown>).name || '')
+    : '';
+  const catName = s.category && typeof s.category === 'object'
+    ? String((s.category as Record<string, unknown>).categoryName || (s.category as Record<string, unknown>).name || '')
+    : '';
+  return {
+    id,
+    seriesId: id,
+    title: String(s.series_name || s.title || s.name || 'Practice Test').trim(),
+    questions,
+    marks,
+    negativeMarks: negRaw,
+    durationMins,
+    isFree: Boolean(s.isFree ?? s.is_free ?? true),
+    isBought: Boolean(s.is_buy === 1 || s.is_buy === true || s.isBought),
+    isAttempted: Boolean(s.is_attempted === 1 || s.is_attempted === true || s.status === 'done' || s.paperStatus === 'done' || (s.attempted_count && Number(s.attempted_count) > 0)),
+    attemptedCount: Number(s.attempted_count ?? s.attemptedCount ?? 0) || 0,
+    maxAttemptLimit: Number(s.max_attempted_limit ?? s.maxAttemptLimit ?? 0) || 0,
+    isPause: Boolean(s.is_pause === 1 || s.is_pause === true || s.status === 'paused'),
+    isRegistered: Boolean(s.isRegistered ?? s.is_registered ?? false),
+    bestScore: typeof s.bestScore === 'number' ? s.bestScore : null,
+    score: typeof s.score === 'number' ? s.score : null,
+    answered: typeof s.answered === 'number' ? s.answered : null,
+    customTag: s.customTag ? String(s.customTag) : s.tag ? String(s.tag) : undefined,
+    year: s.year ? Number(s.year) : undefined,
+    shift: s.shift ? Number(s.shift) : undefined,
+    date: s.date ? String(s.date) : s.live_from_date ? String(s.live_from_date) : undefined,
+    liveFrom: s.live_from_date ? String(s.live_from_date) : undefined,
+    liveTo: s.live_to_date ? String(s.live_to_date) : undefined,
+    examName: s.examName ? String(s.examName) : catName || mainCat || undefined,
+    mainCategoryName: mainCat || undefined,
+    testType: String(s.main_tab || s.test_type || fallbackType),
+    isBilingual: Boolean(s.is_bi_langual || (Array.isArray(s.languages) && s.languages.includes('hi')) || (Array.isArray(s.paperLanguages) && s.paperLanguages.includes('hi'))),
+    languages: Array.isArray(s.languages)
+      ? s.languages.map(String)
+      : Array.isArray(s.paperLanguages)
+      ? s.paperLanguages.map(String)
+      : s.is_bi_langual
+      ? ['en', 'hi']
+      : ['en'],
+    status: s.status ? String(s.status) : undefined,
+    pattern: s.pattern ? String(s.pattern) : undefined
+  };
+}
+
+function getEffectiveNegativeMark(positiveMarks: number, rawNeg: number | string | undefined): number {
+  const neg = Number(rawNeg ?? 0);
+  if (!Number.isFinite(neg) || neg <= 0) return 0;
+  // Vidyagram stores negative_marks either as a percentage (e.g. 25, 33.333, 50) OR as absolute marks (e.g. 0.25, 0.5)
+  if (neg > 1 && positiveMarks > 0) {
+    return Number(((positiveMarks * neg) / 100).toFixed(4));
+  }
+  return neg;
+}
+
+function flattenQuestionSections(rawSections: unknown): Array<{
+  sectionId: string;
+  sectionName: string;
+  sectionTimeMins: number;
+  seriesTimeMins: number;
+  seriesName: string;
+  isBilingual: boolean;
+  questions: Array<Record<string, unknown>>;
+}> {
+  if (!Array.isArray(rawSections)) return [];
+  return rawSections
+    .filter((sec): sec is Record<string, unknown> => Boolean(sec && typeof sec === 'object'))
+    .map((sec, sIdx) => {
+      const secId = String(sec.section_id || sec.sec_id || sec._id || sec.id || `sec_${sIdx}`);
+      const secName = String(sec.section_name || sec.name || `Section ${sIdx + 1}`);
+      const allQ = sec.all_questions;
+      let qList: Array<Record<string, unknown>> = [];
+      if (Array.isArray(allQ)) {
+        qList = allQ.filter((q): q is Record<string, unknown> => Boolean(q && typeof q === 'object'));
+      } else if (allQ && typeof allQ === 'object') {
+        const mapObj = allQ as Record<string, unknown>;
+        const direct = mapObj[secId];
+        if (Array.isArray(direct)) {
+          qList = direct.filter((q): q is Record<string, unknown> => Boolean(q && typeof q === 'object'));
+        } else {
+          for (const val of Object.values(mapObj)) {
+            if (Array.isArray(val)) {
+              qList.push(...val.filter((q): q is Record<string, unknown> => Boolean(q && typeof q === 'object')));
+            }
+          }
+        }
+      }
+      return {
+        sectionId: secId,
+        sectionName: secName,
+        sectionTimeMins: Number(sec.section_time || 0) || 0,
+        seriesTimeMins: Number(sec.series_time || 0) || 0,
+        seriesName: String(sec.series_name || ''),
+        isBilingual: Boolean(sec.is_bi_langual),
+        questions: qList
+      };
+    });
+}
+
+function normalizeQuestionItem(q: Record<string, unknown>, sectionId: string, includeSolution = false) {
+  const qid = String(q.qid || q._id || q.id || '').trim();
+  const posMarks = Number(q.marks ?? q.positive_marks ?? 1) || 1;
+  const negMarks = getEffectiveNegativeMark(posMarks, q.negative_marks as number | string | undefined);
+  const optionsEn: string[] = [];
+  const optionsHi: string[] = [];
+  for (let i = 1; i <= 6; i++) {
+    const en = q[`option_en_${i}`] ?? q[`q${i}_en`];
+    const hi = q[`option_hi_${i}`] ?? q[`q${i}_hi`];
+    if (en !== undefined && en !== null && String(en).trim() !== '') {
+      optionsEn.push(String(en));
+      optionsHi.push(hi !== undefined && hi !== null && String(hi).trim() !== '' ? String(hi) : String(en));
+    } else if (hi !== undefined && hi !== null && String(hi).trim() !== '') {
+      optionsEn.push(String(hi));
+      optionsHi.push(String(hi));
+    }
+  }
+  const base = {
+    qid,
+    secId: String(q.sec_id || sectionId),
+    topicId: String(q.topic_id || ''),
+    quesType: String(q.quesType || q.answerType || q.answer_type || 'single_choice'),
+    marks: posMarks,
+    negativeMarks: negMarks,
+    rawNegativeMarks: Number(q.negative_marks ?? 0) || 0,
+    questionEn: String(q.question_en || q.question || ''),
+    questionHi: String(q.question_hi || q.question_en || q.question || ''),
+    optionsEn,
+    optionsHi,
+    passageEn: q.comprehension_en ? String(q.comprehension_en) : undefined,
+    passageHi: q.comprehension_hi ? String(q.comprehension_hi) : undefined
+  };
+  if (includeSolution) {
+    return {
+      ...base,
+      answerEn: String(q.answer_en ?? q.answer ?? '').trim(),
+      answerHi: String(q.answer_hi ?? q.answer_en ?? q.answer ?? '').trim(),
+      solutionEn: String(q.solution_en || q.solution || ''),
+      solutionHi: String(q.solution_hi || q.solution_en || q.solution || '')
+    };
+  }
+  return base;
+}
+
+app.get('/api/tests/categories', async (req: Request, res: Response) => {
+  const session = resolveOptionalTestSession(req);
+  try {
+    const upstream = await fetchTestUpstream(
+      session,
+      `${VIDYAGRAM_API_BASE}/packages/user/test-series/main-categories`,
+      (headers) => ({ headers }),
+      { timeoutMs: 12000, maxRetries: 2, label: 'vidyagram/test_categories' }
+    );
+    const json = (await upstream.json().catch(() => null)) as { data?: Array<Record<string, unknown>> } | null;
+    const list = Array.isArray(json?.data) ? json.data : [];
+    const categories = list.map((c) => ({
+      id: String(c.main_cat_id || c._id || c.id || ''),
+      name: String(c.main_category || c.name || 'Category'),
+      logo: wrapImgProxy(String(c.logo || '')),
+      packageCount: Number(c.packageCount || 0) || 0
+    })).filter((c) => c.id);
+    return res.json({ categories });
+  } catch (err: unknown) {
+    return res.status(502).json({ categories: [], error: (err as Error).message || 'Failed to load test categories.' });
+  }
+});
+
+app.get('/api/tests/packages', async (req: Request, res: Response) => {
+  const session = resolveOptionalTestSession(req);
+  const mainCatId = String(req.query.main_cat_id || '').trim();
+  const params = new URLSearchParams();
+  if (session?.userId) params.set('user_id', session.userId);
+  if (mainCatId) params.set('main_cat_id', mainCatId);
+
+  try {
+    const upstream = await fetchTestUpstream(
+      session,
+      `${VIDYAGRAM_API_BASE}/packages/user/test-series?${params.toString()}`,
+      (headers) => ({ headers }),
+      { timeoutMs: 15000, maxRetries: 2, label: 'vidyagram/test_packages' }
+    );
+    const json = (await upstream.json().catch(() => null)) as { data?: Array<Record<string, unknown>> } | null;
+    const rawList = Array.isArray(json?.data) ? json.data : [];
+    const packages = rawList
+      .map((p) => ({
+        id: String(p.id || p._id || ''),
+        name: String(p.packageName || p.name || 'Test Series'),
+        image: wrapImgProxy(String(p.packageImage || p.image || '')),
+        description: p.description ? String(p.description) : '',
+        price: p.price !== null && p.price !== undefined ? Number(p.price) : null,
+        isFree: Boolean(p.isFree),
+        isBought: Boolean(p.is_buy === 1 || p.is_buy === true),
+        isCombo: Boolean(p.isCombo),
+        comboPackages: Array.isArray(p.comboPackages) ? p.comboPackages : [],
+        customTag: p.customTag ? String(p.customTag) : undefined,
+        mainCategoryId: p.mainCategoryId ? String(p.mainCategoryId) : '',
+        testCount: Number(p.testCount || 0) || 0,
+        freeCount: Number(p.freeCount || 0) || 0,
+        attemptPercentage: Number(p.attemptPercentage || 0) || 0,
+        tabs: Array.isArray(p.tabs) ? p.tabs : [],
+        languages: Array.isArray(p.languages) ? p.languages.map(String) : ['en']
+      }))
+      .filter((p) => p.id);
+    return res.json({ packages, total: packages.length });
+  } catch (err: unknown) {
+    return res.status(502).json({ packages: [], total: 0, error: (err as Error).message || 'Failed to load test series packages.' });
+  }
+});
+
+app.get('/api/tests/package/:packageId/tabs', async (req: Request, res: Response) => {
+  const session = resolveOptionalTestSession(req);
+  const packageId = String(req.params.packageId || '').trim();
+  if (!packageId) return res.status(400).json({ error: 'packageId is required' });
+
+  const q = new URLSearchParams({ withPackage: '1' });
+  if (req.query.stage) q.set('stage', String(req.query.stage));
+  if (req.query.kind) q.set('kind', String(req.query.kind));
+
+  try {
+    const upstream = await fetchTestUpstream(
+      session,
+      `${VIDYAGRAM_API_BASE}/packages/package-tabs/${encodeURIComponent(packageId)}?${q.toString()}`,
+      (headers) => ({ headers }),
+      { timeoutMs: 12000, maxRetries: 2, label: 'vidyagram/package_tabs' }
+    );
+    const json = (await upstream.json().catch(() => null)) as {
+      data?: string[];
+      types?: Array<{ value: string; label: string }>;
+      sections?: Array<{ stage: string; kind: string; count: number }>;
+      package?: Record<string, unknown>;
+    } | null;
+    return res.json({
+      tabs: Array.isArray(json?.data) ? json.data : [],
+      types: Array.isArray(json?.types) ? json.types : [],
+      sections: Array.isArray(json?.sections) ? json.sections : [],
+      package: json?.package || null
+    });
+  } catch (err: unknown) {
+    return res.status(502).json({ tabs: [], types: [], sections: [], error: (err as Error).message });
+  }
+});
+
+app.post('/api/tests/package/:packageId/series', async (req: Request, res: Response) => {
+  const session = resolveOptionalTestSession(req);
+  const packageId = String(req.params.packageId || '').trim();
+  if (!packageId) return res.status(400).json({ error: 'packageId is required' });
+
+  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+  const testSlug = String(body.testType || 'test-series').trim() || 'test-series';
+  const payload: Record<string, unknown> = {
+    packageId,
+    start: Number(body.start || 0) || 0,
+    limit: Math.min(Math.max(Number(body.limit || 25) || 25, 1), 100),
+    customTag: String(body.customTag || 'all').trim() || 'all',
+    userId: session?.userId || '',
+    status: String(body.status || 'all').trim() || 'all',
+    q: String(body.q || '').trim(),
+    withCounts: true
+  };
+  if (body.type !== undefined && body.type !== '' && body.type !== 'all') payload.type = String(body.type);
+  if (body.stage) payload.stage = String(body.stage);
+  if (body.kind) payload.kind = String(body.kind);
+
+  try {
+    const upstream = await fetchTestUpstream(
+      session,
+      `${VIDYAGRAM_API_BASE}/series/package/${encodeURIComponent(testSlug)}`,
+      (headers) => ({ method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }),
+      { timeoutMs: 15000, maxRetries: 2, label: 'vidyagram/package_series' }
+    );
+    const json = (await upstream.json().catch(() => null)) as {
+      data?: {
+        series?: Array<Record<string, unknown>>;
+        total?: number;
+        hasMore?: boolean;
+        counts?: Record<string, unknown>;
+        tabCounts?: Array<{ tag: string; count: number }>;
+      };
+    } | null;
+    const rawSeries = Array.isArray(json?.data?.series) ? json.data.series : [];
+    const tests = rawSeries.map((item) => normalizeSeriesItem(item, testSlug)).filter((x): x is NonNullable<typeof x> => x !== null);
+    return res.json({
+      tests,
+      total: Number(json?.data?.total ?? tests.length) || 0,
+      hasMore: Boolean(json?.data?.hasMore),
+      counts: json?.data?.counts || null,
+      tabCounts: Array.isArray(json?.data?.tabCounts) ? json.data.tabCounts : []
+    });
+  } catch (err: unknown) {
+    return res.status(502).json({ tests: [], total: 0, hasMore: false, error: (err as Error).message });
+  }
+});
+
+app.get('/api/tests/live', async (req: Request, res: Response) => {
+  const session = resolveOptionalTestSession(req);
+  try {
+    const upstream = await fetchTestUpstream(
+      session,
+      `${VIDYAGRAM_API_BASE}/series/live-test`,
+      (headers) => ({
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId: session?.userId || '', customer_id: VIDYAGRAM_CUSTOMER_ID })
+      }),
+      { timeoutMs: 12000, maxRetries: 2, label: 'vidyagram/live_tests' }
+    );
+    const json = (await upstream.json().catch(() => null)) as {
+      data?: { live?: Array<Record<string, unknown>>; upcoming?: Array<Record<string, unknown>>; previous?: Array<Record<string, unknown>> };
+    } | null;
+    const live = (Array.isArray(json?.data?.live) ? json.data.live : []).map((t) => normalizeSeriesItem(t, 'live-test')).filter(Boolean);
+    const upcoming = (Array.isArray(json?.data?.upcoming) ? json.data.upcoming : []).map((t) => normalizeSeriesItem(t, 'live-test')).filter(Boolean);
+    const previous = (Array.isArray(json?.data?.previous) ? json.data.previous : []).map((t) => normalizeSeriesItem(t, 'live-test')).filter(Boolean);
+    return res.json({ live, upcoming, previous });
+  } catch (err: unknown) {
+    return res.status(502).json({ live: [], upcoming: [], previous: [], error: (err as Error).message });
+  }
+});
+
+app.post('/api/tests/live/register', async (req: Request, res: Response) => {
+  const session = resolveSessionFromReq(req);
+  if (!session) return res.status(401).json({ success: false, msg: 'Please sign in first.' });
+  const seriesId = String((req.body as Record<string, unknown>)?.seriesId || '').trim();
+  if (!seriesId) return res.status(400).json({ success: false, msg: 'seriesId required' });
+  try {
+    const upstream = await fetchTestUpstream(
+      session,
+      `${VIDYAGRAM_API_BASE}/series/live-test/register`,
+      (headers) => ({
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId: session.userId, seriesId })
+      }),
+      { timeoutMs: 10000, maxRetries: 1, label: 'vidyagram/live_register' }
+    );
+    const json = await upstream.json().catch(() => ({}));
+    return res.status(upstream.ok ? 200 : 400).json({ success: upstream.ok, ...(json as object) });
+  } catch (err: unknown) {
+    return res.status(502).json({ success: false, msg: (err as Error).message });
+  }
+});
+
+app.post('/api/tests/live/unregister', async (req: Request, res: Response) => {
+  const session = resolveSessionFromReq(req);
+  if (!session) return res.status(401).json({ success: false, msg: 'Please sign in first.' });
+  const seriesId = String((req.body as Record<string, unknown>)?.seriesId || '').trim();
+  if (!seriesId) return res.status(400).json({ success: false, msg: 'seriesId required' });
+  try {
+    const upstream = await fetchTestUpstream(
+      session,
+      `${VIDYAGRAM_API_BASE}/series/live-test/unregister`,
+      (headers) => ({
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId: session.userId, seriesId })
+      }),
+      { timeoutMs: 10000, maxRetries: 1, label: 'vidyagram/live_unregister' }
+    );
+    const json = await upstream.json().catch(() => ({}));
+    return res.status(upstream.ok ? 200 : 400).json({ success: upstream.ok, ...(json as object) });
+  } catch (err: unknown) {
+    return res.status(502).json({ success: false, msg: (err as Error).message });
+  }
+});
+
+app.get('/api/tests/daily-quiz', async (req: Request, res: Response) => {
+  const session = resolveOptionalTestSession(req);
+  const dateStr = String(req.query.date || new Date().toISOString().slice(0, 10)).trim();
+  try {
+    const upstream = await fetchTestUpstream(
+      session,
+      `${VIDYAGRAM_API_BASE}/series/daily-quiz`,
+      (headers) => ({
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ date: dateStr, userId: session?.userId || '' })
+      }),
+      { timeoutMs: 12000, maxRetries: 2, label: 'vidyagram/daily_quiz' }
+    );
+    const json = (await upstream.json().catch(() => null)) as { data?: Array<Record<string, unknown>> } | null;
+    const rawList = Array.isArray(json?.data) ? json.data : [];
+    const quizzes = rawList.map((q) => normalizeSeriesItem(q, 'daily-quiz')).filter(Boolean);
+    return res.json({ date: dateStr, quizzes });
+  } catch (err: unknown) {
+    return res.status(502).json({ date: dateStr, quizzes: [], error: (err as Error).message });
+  }
+});
+
+app.get('/api/tests/pyq', async (req: Request, res: Response) => {
+  const session = resolveOptionalTestSession(req);
+  try {
+    const upstream = await fetchTestUpstream(
+      session,
+      `${VIDYAGRAM_API_BASE}/pyq`,
+      (headers) => ({ headers }),
+      { timeoutMs: 12000, maxRetries: 2, label: 'vidyagram/pyq' }
+    );
+    const json = (await upstream.json().catch(() => null)) as { data?: Record<string, unknown> } | null;
+    return res.json(json?.data || { boards: [] });
+  } catch (err: unknown) {
+    return res.status(502).json({ boards: [], error: (err as Error).message });
+  }
+});
+
+app.get('/api/tests/pyq/papers', async (req: Request, res: Response) => {
+  const session = resolveOptionalTestSession(req);
+  const qs = new URLSearchParams();
+  for (const key of ['examId', 'boardId', 'type', 'tag', 'status', 'q', 'start', 'limit']) {
+    const val = req.query[key];
+    if (val !== undefined && val !== '') qs.set(key, String(val));
+  }
+  if (!qs.has('limit')) qs.set('limit', '30');
+  try {
+    const upstream = await fetchTestUpstream(
+      session,
+      `${VIDYAGRAM_API_BASE}/pyq/papers?${qs.toString()}`,
+      (headers) => ({ headers }),
+      { timeoutMs: 12000, maxRetries: 2, label: 'vidyagram/pyq_papers' }
+    );
+    const json = (await upstream.json().catch(() => null)) as {
+      data?: { total?: number; hasMore?: boolean; papers?: Array<Record<string, unknown>>; counts?: Record<string, unknown> };
+    } | null;
+    const raw = Array.isArray(json?.data?.papers) ? json.data.papers : [];
+    const tests = raw.map((p) => normalizeSeriesItem(p, 'previous-year-paper')).filter(Boolean);
+    return res.json({
+      tests,
+      total: Number(json?.data?.total ?? tests.length) || 0,
+      hasMore: Boolean(json?.data?.hasMore),
+      counts: json?.data?.counts || null
+    });
+  } catch (err: unknown) {
+    return res.status(502).json({ tests: [], total: 0, hasMore: false, error: (err as Error).message });
+  }
+});
+
+app.get('/api/tests/chapter', async (req: Request, res: Response) => {
+  const session = resolveOptionalTestSession(req);
+  const qs = new URLSearchParams();
+  if (req.query.mainCategoryId) qs.set('mainCategoryId', String(req.query.mainCategoryId));
+  try {
+    const upstream = await fetchTestUpstream(
+      session,
+      `${VIDYAGRAM_API_BASE}/chapter-tests?${qs.toString()}`,
+      (headers) => ({ headers }),
+      { timeoutMs: 12000, maxRetries: 2, label: 'vidyagram/chapter_tests' }
+    );
+    const json = (await upstream.json().catch(() => null)) as { data?: Record<string, unknown> } | null;
+    return res.json(json?.data || { boards: [], subjects: [], chapters: [] });
+  } catch (err: unknown) {
+    return res.status(502).json({ boards: [], subjects: [], chapters: [], error: (err as Error).message });
+  }
+});
+
+app.get('/api/tests/chapter/list', async (req: Request, res: Response) => {
+  const session = resolveOptionalTestSession(req);
+  const qs = new URLSearchParams();
+  for (const key of ['mainCategoryId', 'subjectId', 'chapterId', 'status', 'q', 'start', 'limit']) {
+    const val = req.query[key];
+    if (val !== undefined && val !== '') qs.set(key, String(val));
+  }
+  if (!qs.has('limit')) qs.set('limit', '30');
+  try {
+    const upstream = await fetchTestUpstream(
+      session,
+      `${VIDYAGRAM_API_BASE}/chapter-tests/list?${qs.toString()}`,
+      (headers) => ({ headers }),
+      { timeoutMs: 12000, maxRetries: 2, label: 'vidyagram/chapter_list' }
+    );
+    const json = (await upstream.json().catch(() => null)) as {
+      data?: { total?: number; hasMore?: boolean; tests?: Array<Record<string, unknown>>; counts?: Record<string, unknown> };
+    } | null;
+    const raw = Array.isArray(json?.data?.tests) ? json.data.tests : [];
+    const tests = raw.map((t) => normalizeSeriesItem(t, 'chapter-test')).filter(Boolean);
+    return res.json({
+      tests,
+      total: Number(json?.data?.total ?? tests.length) || 0,
+      hasMore: Boolean(json?.data?.hasMore),
+      counts: json?.data?.counts || null
+    });
+  } catch (err: unknown) {
+    return res.status(502).json({ tests: [], total: 0, hasMore: false, error: (err as Error).message });
+  }
+});
+
+app.get('/api/tests/sectional', async (req: Request, res: Response) => {
+  const session = resolveOptionalTestSession(req);
+  const qs = new URLSearchParams();
+  if (req.query.mainCategoryId) qs.set('mainCategoryId', String(req.query.mainCategoryId));
+  try {
+    const upstream = await fetchTestUpstream(
+      session,
+      `${VIDYAGRAM_API_BASE}/sectional-tests?${qs.toString()}`,
+      (headers) => ({ headers }),
+      { timeoutMs: 12000, maxRetries: 2, label: 'vidyagram/sectional_tests' }
+    );
+    const json = (await upstream.json().catch(() => null)) as { data?: Record<string, unknown> } | null;
+    return res.json(json?.data || { boards: [], sections: [], exams: [] });
+  } catch (err: unknown) {
+    return res.status(502).json({ boards: [], sections: [], exams: [], error: (err as Error).message });
+  }
+});
+
+app.get('/api/tests/sectional/tests', async (req: Request, res: Response) => {
+  const session = resolveOptionalTestSession(req);
+  const qs = new URLSearchParams();
+  for (const key of ['mainCategoryId', 'sectionId', 'start', 'limit']) {
+    const val = req.query[key];
+    if (val !== undefined && val !== '') qs.set(key, String(val));
+  }
+  if (!qs.has('limit')) qs.set('limit', '30');
+  try {
+    const upstream = await fetchTestUpstream(
+      session,
+      `${VIDYAGRAM_API_BASE}/sectional-tests/tests?${qs.toString()}`,
+      (headers) => ({ headers }),
+      { timeoutMs: 12000, maxRetries: 2, label: 'vidyagram/sectional_rows' }
+    );
+    const json = (await upstream.json().catch(() => null)) as {
+      data?: { total?: number; hasMore?: boolean; tests?: Array<Record<string, unknown>> };
+    } | null;
+    const raw = Array.isArray(json?.data?.tests) ? json.data.tests : [];
+    const tests = raw.map((t) => normalizeSeriesItem(t, 'sectional-test')).filter(Boolean);
+    return res.json({
+      tests,
+      total: Number(json?.data?.total ?? tests.length) || 0,
+      hasMore: Boolean(json?.data?.hasMore)
+    });
+  } catch (err: unknown) {
+    return res.status(502).json({ tests: [], total: 0, hasMore: false, error: (err as Error).message });
+  }
+});
+
+app.get('/api/tests/attempted', async (req: Request, res: Response) => {
+  const session = resolveSessionFromReq(req);
+  if (!session) return res.json({ tests: [], requiresLogin: true });
+  try {
+    const [myRes, attRes] = await Promise.all([
+      fetchTestUpstream(
+        session,
+        `${VIDYAGRAM_API_BASE}/user-test/my-practice?filter=all&start=0&limit=50`,
+        (headers) => ({ headers }),
+        { timeoutMs: 12000, maxRetries: 1, label: 'vidyagram/my_practice' }
+      ).catch(() => null),
+      fetchTestUpstream(
+        session,
+        `${VIDYAGRAM_API_BASE}/user-test/attempted-by-types`,
+        (headers) => ({
+          method: 'POST',
+          headers: { ...headers, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            test_types: ['test-series', 'live-test', 'daily-quiz', 'previous-year-paper', 'chapter-test', 'sectional-test'],
+            start: 0,
+            limit: 50,
+            userId: session.userId
+          })
+        }),
+        { timeoutMs: 12000, maxRetries: 1, label: 'vidyagram/attempted_by_types' }
+      ).catch(() => null)
+    ]);
+
+    const out: Array<Record<string, unknown>> = [];
+    const seen = new Set<string>();
+    const collect = (arr: unknown) => {
+      if (!Array.isArray(arr)) return;
+      for (const item of arr) {
+        if (!item || typeof item !== 'object') continue;
+        const norm = normalizeSeriesItem(item as Record<string, unknown>, 'test-series');
+        if (!norm || seen.has(norm.id)) continue;
+        seen.add(norm.id);
+        out.push({ ...norm, isAttempted: true });
+      }
+    };
+
+    if (myRes?.ok) {
+      const mj = (await myRes.json().catch(() => null)) as { data?: unknown } | null;
+      const d = mj?.data as { tests?: unknown; items?: unknown; series?: unknown } | unknown[] | undefined;
+      if (Array.isArray(d)) collect(d);
+      else collect(d?.tests || d?.items || d?.series);
+    }
+    if (attRes?.ok) {
+      const aj = (await attRes.json().catch(() => null)) as { data?: unknown } | null;
+      const d = aj?.data as { tests?: unknown; series?: unknown; attempted?: unknown } | unknown[] | undefined;
+      if (Array.isArray(d)) collect(d);
+      else collect(d?.tests || d?.series || d?.attempted);
+    }
+    return res.json({ tests: out });
+  } catch (err: unknown) {
+    return res.status(502).json({ tests: [], error: (err as Error).message });
+  }
+});
+
+app.get('/api/tests/:seriesId/instructions', async (req: Request, res: Response) => {
+  const session = resolveOptionalTestSession(req);
+  const seriesId = String(req.params.seriesId || '').trim();
+  if (!seriesId) return res.status(400).json({ error: 'seriesId required' });
+  try {
+    const [insRes, detRes] = await Promise.all([
+      fetchTestUpstream(
+        session,
+        `${VIDYAGRAM_API_BASE}/instructions/series/${encodeURIComponent(seriesId)}`,
+        (headers) => ({ headers }),
+        { timeoutMs: 12000, maxRetries: 2, label: 'vidyagram/test_instructions' }
+      ).catch(() => null),
+      fetchTestUpstream(
+        session,
+        `${VIDYAGRAM_API_BASE}/series/user-test-details/${encodeURIComponent(seriesId)}`,
+        (headers) => ({ headers }),
+        { timeoutMs: 10000, maxRetries: 1, label: 'vidyagram/test_details' }
+      ).catch(() => null)
+    ]);
+    const insJson = insRes?.ok ? ((await insRes.json().catch(() => null)) as { data?: Record<string, unknown> } | null) : null;
+    const detJson = detRes?.ok ? ((await detRes.json().catch(() => null)) as { data?: Record<string, unknown> } | null) : null;
+    return res.json({
+      instructions: insJson?.data || null,
+      details: detJson?.data || null
+    });
+  } catch (err: unknown) {
+    return res.status(502).json({ instructions: null, details: null, error: (err as Error).message });
+  }
+});
+
+app.get('/api/tests/:seriesId/questions', async (req: Request, res: Response) => {
+  const session = resolveOptionalTestSession(req);
+  const seriesId = String(req.params.seriesId || '').trim();
+  if (!seriesId) return res.status(400).json({ error: 'seriesId required' });
+  try {
+    const upstream = await fetchTestUpstream(
+      session,
+      `${VIDYAGRAM_API_BASE}/series/questions/${encodeURIComponent(seriesId)}`,
+      (headers) => ({ headers }),
+      { timeoutMs: 18000, maxRetries: 2, label: 'vidyagram/test_questions' }
+    );
+    const json = (await upstream.json().catch(() => null)) as { state?: number; message?: string; msg?: string; data?: unknown } | null;
+    if (!upstream.ok || !json?.data) {
+      return res.status(upstream.ok ? 404 : upstream.status).json({
+        sections: [],
+        error: json?.message || json?.msg || 'Unable to load test questions.'
+      });
+    }
+    const rawSections = flattenQuestionSections(json.data);
+    const sections = rawSections.map((sec) => ({
+      sectionId: sec.sectionId,
+      sectionName: sec.sectionName,
+      sectionTimeMins: sec.sectionTimeMins,
+      seriesTimeMins: sec.seriesTimeMins,
+      seriesName: sec.seriesName,
+      isBilingual: sec.isBilingual,
+      questions: sec.questions.map((q) => normalizeQuestionItem(q, sec.sectionId, false)).filter((q) => q.qid)
+    })).filter((sec) => sec.questions.length > 0);
+    return res.json({
+      seriesId,
+      title: rawSections[0]?.seriesName || '',
+      durationMins: rawSections[0]?.seriesTimeMins || sections.reduce((sum, s) => sum + (s.sectionTimeMins || 0), 0) || 60,
+      isBilingual: sections.some((s) => s.isBilingual),
+      sections,
+      totalQuestions: sections.reduce((sum, s) => sum + s.questions.length, 0)
+    });
+  } catch (err: unknown) {
+    return res.status(502).json({ sections: [], error: (err as Error).message || 'Failed to fetch questions.' });
+  }
+});
+
+app.get('/api/tests/:seriesId/solutions', async (req: Request, res: Response) => {
+  const session = resolveOptionalTestSession(req);
+  const seriesId = String(req.params.seriesId || '').trim();
+  if (!seriesId) return res.status(400).json({ error: 'seriesId required' });
+  try {
+    const upstream = await fetchTestUpstream(
+      session,
+      `${VIDYAGRAM_API_BASE}/series/solution-questions/${encodeURIComponent(seriesId)}`,
+      (headers) => ({ headers }),
+      { timeoutMs: 18000, maxRetries: 2, label: 'vidyagram/test_solutions' }
+    );
+    const json = (await upstream.json().catch(() => null)) as { data?: unknown; message?: string; msg?: string } | null;
+    if (!upstream.ok || !json?.data) {
+      return res.status(upstream.ok ? 404 : upstream.status).json({
+        sections: [],
+        error: json?.message || json?.msg || 'Solutions are not available yet.'
+      });
+    }
+    const rawSections = flattenQuestionSections(json.data);
+    const sections = rawSections.map((sec) => ({
+      sectionId: sec.sectionId,
+      sectionName: sec.sectionName,
+      sectionTimeMins: sec.sectionTimeMins,
+      seriesTimeMins: sec.seriesTimeMins,
+      seriesName: sec.seriesName,
+      isBilingual: sec.isBilingual,
+      questions: sec.questions.map((q) => normalizeQuestionItem(q, sec.sectionId, true)).filter((q) => q.qid)
+    })).filter((sec) => sec.questions.length > 0);
+    return res.json({
+      seriesId,
+      title: rawSections[0]?.seriesName || '',
+      sections,
+      totalQuestions: sections.reduce((sum, s) => sum + s.questions.length, 0)
+    });
+  } catch (err: unknown) {
+    return res.status(502).json({ sections: [], error: (err as Error).message || 'Failed to fetch solutions.' });
+  }
+});
+
+app.post('/api/tests/:seriesId/submit', async (req: Request, res: Response) => {
+  const session = resolveOptionalTestSession(req);
+  const seriesId = String(req.params.seriesId || '').trim();
+  if (!seriesId) return res.status(400).json({ error: 'seriesId required' });
+
+  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+    answers?: Record<string, string>;
+    marked?: Record<string, boolean>;
+    visited?: Record<string, boolean>;
+    questionTimes?: Record<string, number>;
+    timeSpentSecs?: number;
+    totalTimeMins?: number;
+    testType?: string;
+    packageId?: string;
+    courseId?: string;
+  };
+  const answers = body.answers && typeof body.answers === 'object' ? body.answers : {};
+  const marked = body.marked && typeof body.marked === 'object' ? body.marked : {};
+  const questionTimes = body.questionTimes && typeof body.questionTimes === 'object' ? body.questionTimes : {};
+  const timeSpentSecs = Math.max(0, Number(body.timeSpentSecs || 0) || 0);
+  const totalTimeMins = Math.max(1, Number(body.totalTimeMins || 60) || 60);
+
+  try {
+    // 1. Fetch solution questions to compute verified score, section breakdown & answers
+    const solRes = await fetchTestUpstream(
+      session,
+      `${VIDYAGRAM_API_BASE}/series/solution-questions/${encodeURIComponent(seriesId)}`,
+      (headers) => ({ headers }),
+      { timeoutMs: 18000, maxRetries: 2, label: 'vidyagram/submit_solutions' }
+    );
+    const solJson = (await solRes.json().catch(() => null)) as { data?: unknown } | null;
+    const rawSections = flattenQuestionSections(solJson?.data);
+
+    let totalQuestions = 0;
+    let totalMarks = 0;
+    let score = 0;
+    let correct = 0;
+    let incorrect = 0;
+    let unattempted = 0;
+
+    const allAnswerData: Array<Record<string, unknown>> = [];
+    const allNotAnswerData: Array<Record<string, unknown>> = [];
+    const allMarkedData: Array<Record<string, unknown>> = [];
+    const allSections: string[] = [];
+    const sectionBreakdown: Array<{
+      sectionId: string;
+      sectionName: string;
+      total: number;
+      correct: number;
+      incorrect: number;
+      unattempted: number;
+      score: number;
+      maxMarks: number;
+    }> = [];
+
+    const normalizedSections = rawSections.map((sec) => {
+      allSections.push(sec.sectionName);
+      let sCorrect = 0;
+      let sIncorrect = 0;
+      let sUnattempted = 0;
+      let sScore = 0;
+      let sMax = 0;
+
+      const normQs = sec.questions.map((q) => {
+        const nq = normalizeQuestionItem(q, sec.sectionId, true) as ReturnType<typeof normalizeQuestionItem> & {
+          answerEn: string;
+          answerHi: string;
+          solutionEn: string;
+          solutionHi: string;
+        };
+        if (!nq.qid) return null;
+        totalQuestions++;
+        totalMarks += nq.marks;
+        sMax += nq.marks;
+
+        const userAns = String(answers[nq.qid] || '').trim();
+        const qTime = Number(questionTimes[nq.qid] || 0) || 0;
+        const correctAns = String(nq.answerEn || nq.answerHi || '').trim();
+
+        if (userAns) {
+          allAnswerData.push({
+            q_id: nq.qid,
+            q_ans: userAns,
+            q_time: qTime,
+            sec_id: nq.secId,
+            topic_id: nq.topicId,
+            answer_type: nq.quesType
+          });
+          if (correctAns && userAns === correctAns) {
+            correct++;
+            sCorrect++;
+            score += nq.marks;
+            sScore += nq.marks;
+          } else {
+            incorrect++;
+            sIncorrect++;
+            score -= nq.negativeMarks;
+            sScore -= nq.negativeMarks;
+          }
+        } else if (marked[nq.qid]) {
+          unattempted++;
+          sUnattempted++;
+          allMarkedData.push({ q_id: nq.qid, q_time: qTime, sec_id: nq.secId, answer_type: nq.quesType });
+        } else {
+          unattempted++;
+          sUnattempted++;
+          allNotAnswerData.push({ q_id: nq.qid, q_time: qTime, q_ans: 0, sec_id: nq.secId, answer_type: nq.quesType });
+        }
+        return nq;
+      }).filter((x): x is NonNullable<typeof x> => x !== null);
+
+      sectionBreakdown.push({
+        sectionId: sec.sectionId,
+        sectionName: sec.sectionName,
+        total: normQs.length,
+        correct: sCorrect,
+        incorrect: sIncorrect,
+        unattempted: sUnattempted,
+        score: Number(sScore.toFixed(2)),
+        maxMarks: Number(sMax.toFixed(2))
+      });
+
+      return {
+        sectionId: sec.sectionId,
+        sectionName: sec.sectionName,
+        sectionTimeMins: sec.sectionTimeMins,
+        seriesTimeMins: sec.seriesTimeMins,
+        seriesName: sec.seriesName,
+        isBilingual: sec.isBilingual,
+        questions: normQs
+      };
+    });
+
+    // 2. Also attempt upstream save to Vidyagram account (non-blocking if upstream rejects)
+    let syncedToVidyagram = false;
+    let attemptNumber: number | null = null;
+    if (session?.token) {
+      try {
+        const totalTimeSecs = totalTimeMins * 60;
+        const savePayload: Record<string, unknown> = {
+          userId: session.userId,
+          seriesId,
+          totalTime: Math.max(0, totalTimeSecs - timeSpentSecs),
+          test_total_time: totalTimeSecs,
+          time_spent: timeSpentSecs,
+          totalQuestions: allAnswerData.length,
+          allSections,
+          allAnswerData,
+          allNotAnswerData,
+          allMarkedData,
+          allsaveData: '',
+          test_type: body.testType || 'test-series'
+        };
+        if (body.packageId) savePayload.packageId = body.packageId;
+        if (body.courseId) savePayload.courseId = body.courseId;
+
+        const saveRes = await fetchTestUpstream(
+          session,
+          `${VIDYAGRAM_API_BASE}/user-test/save`,
+          (headers) => ({ method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify(savePayload) }),
+          { timeoutMs: 12000, maxRetries: 1, label: 'vidyagram/user_test_save' }
+        );
+        const saveJson = (await saveRes.json().catch(() => null)) as { state?: number; data?: { attempt?: number; attemptCount?: number } } | null;
+        if (saveRes.ok && (!saveJson?.state || Number(saveJson.state) === 200)) {
+          syncedToVidyagram = true;
+          attemptNumber = Number(saveJson?.data?.attempt || saveJson?.data?.attemptCount || 1) || 1;
+        }
+      } catch {}
+    }
+
+    const attempted = correct + incorrect;
+    const accuracy = attempted > 0 ? Number(((correct / attempted) * 100).toFixed(1)) : 0;
+
+    return res.json({
+      success: true,
+      syncedToVidyagram,
+      attemptNumber,
+      summary: {
+        totalQuestions,
+        totalMarks: Number(totalMarks.toFixed(2)),
+        score: Number(score.toFixed(2)),
+        correct,
+        incorrect,
+        unattempted,
+        attempted,
+        accuracy,
+        timeSpentSecs
+      },
+      sectionBreakdown,
+      solutions: normalizedSections
+    });
+  } catch (err: unknown) {
+    return res.status(502).json({ success: false, error: (err as Error).message || 'Failed to submit test.' });
+  }
+});
+
+app.get('/api/tests/:seriesId/result', async (req: Request, res: Response) => {
+  const session = resolveSessionFromReq(req);
+  if (!session) return res.status(401).json({ error: 'Please sign in first.' });
+  const seriesId = String(req.params.seriesId || '').trim();
+  const attempt = String(req.query.attempt || '1').trim() || '1';
+  if (!seriesId) return res.status(400).json({ error: 'seriesId required' });
+  try {
+    const [resUpstream, rankUpstream, userSolUpstream] = await Promise.all([
+      fetchTestUpstream(
+        session,
+        `${VIDYAGRAM_API_BASE}/user-test/get-result/${encodeURIComponent(session.userId)}/${encodeURIComponent(seriesId)}/${encodeURIComponent(attempt)}`,
+        (headers) => ({ headers }),
+        { timeoutMs: 12000, maxRetries: 1, label: 'vidyagram/get_result' }
+      ).catch(() => null),
+      fetchTestUpstream(
+        session,
+        `${VIDYAGRAM_API_BASE}/user-test/rank-data/${encodeURIComponent(session.userId)}/${encodeURIComponent(seriesId)}/${encodeURIComponent(attempt)}`,
+        (headers) => ({ headers }),
+        { timeoutMs: 10000, maxRetries: 1, label: 'vidyagram/rank_data' }
+      ).catch(() => null),
+      fetchTestUpstream(
+        session,
+        `${VIDYAGRAM_API_BASE}/user-test/user-solution-new/${encodeURIComponent(session.userId)}/${encodeURIComponent(seriesId)}/${encodeURIComponent(attempt)}`,
+        (headers) => ({ headers }),
+        { timeoutMs: 12000, maxRetries: 1, label: 'vidyagram/user_solution' }
+      ).catch(() => null)
+    ]);
+    const resultData = resUpstream?.ok ? await resUpstream.json().catch(() => null) : null;
+    const rankData = rankUpstream?.ok ? await rankUpstream.json().catch(() => null) : null;
+    const userSolData = userSolUpstream?.ok ? await userSolUpstream.json().catch(() => null) : null;
+    return res.json({
+      result: (resultData as { data?: unknown } | null)?.data || resultData,
+      rank: (rankData as { data?: unknown } | null)?.data || rankData,
+      userSolution: (userSolData as { data?: unknown } | null)?.data || userSolData
+    });
+  } catch (err: unknown) {
+    return res.status(502).json({ error: (err as Error).message });
   }
 });
 
@@ -1943,10 +3021,10 @@ app.get(['/api/video_details', '/get/fetchVideoDetailsById'], async (req: Reques
     if (reason === 'invalid') clearSessionCookie(res);
     return res.status(401).json({ success: false, sessionExpired: true, error: 'Please sign in first.' });
   }
-  const valid = await tryRefreshSessionToken(session, reason === 'expired');
-  if (!valid) {
+  const refreshState = await tryRefreshSessionToken(session, false);
+  if (refreshState === 'auth_rejected') {
     clearSessionCookie(res);
-    return res.status(401).json({ success: false, sessionExpired: true, error: 'Session expired.' });
+    return res.status(401).json({ success: false, sessionExpired: true, error: 'Vidyagram rejected your saved login.' });
   }
 
   const courseId = String(req.query.course_id || req.query.batch_id || '').trim();
@@ -1981,11 +3059,14 @@ app.get(['/api/video_details', '/get/fetchVideoDetailsById'], async (req: Reques
 
     let j = (await upstream.json().catch(() => null)) as { state?: number; msg?: string; message?: string; url?: string; data?: { url?: string; expiresAt?: string; title?: string } } | null;
     if (isUpstreamUnauthorized(upstream.status, j)) {
-      const relogged = await reloginSessionWithStoredCreds(session);
-      if (!relogged) {
+      const relogState = await reloginSessionWithStoredCreds(session);
+      if (relogState === 'auth_rejected') {
         invalidateSession(session);
         clearSessionCookie(res);
-        return res.status(401).json({ success: false, sessionExpired: true, error: j?.msg || j?.message || 'Session terminated.' });
+        return res.status(401).json({ success: false, sessionExpired: true, error: j?.msg || j?.message || 'Vidyagram rejected your saved login.' });
+      }
+      if (relogState === 'transient_error') {
+        return res.status(503).json({ success: false, error: 'Vidyagram is temporarily unreachable. Please retry.' });
       }
       upstream = await fetchWith503Retry(`${VIDYAGRAM_API_BASE}/classes/${encodeURIComponent(videoId)}/playback`, { headers: buildAuthHeaders(session) }, { timeoutMs: 12000, maxRetries: 1, label: 'vidyagram/playback_retry', logTextBody: false });
       j = (await upstream.json().catch(() => null)) as typeof j;
@@ -2032,10 +3113,10 @@ app.get(['/api/video_details', '/get/fetchVideoDetailsById'], async (req: Reques
 });
 
 app.get(['/api/pdf_proxy', '/pdf'], async (req: Request, res: Response) => {
-  const { session, reason } = resolveSessionDetailsFromReq(req);
+  const { session } = resolveSessionDetailsFromReq(req);
   if (!session) return res.status(401).json({ sessionExpired: true, error: 'Please sign in first.' });
-  const valid = await tryRefreshSessionToken(session, reason === 'expired');
-  if (!valid) return res.status(401).json({ sessionExpired: true, error: 'Session expired.' });
+  const refreshState = await tryRefreshSessionToken(session, false);
+  if (refreshState === 'auth_rejected') return res.status(401).json({ sessionExpired: true, error: 'Vidyagram rejected your saved login.' });
 
   const rawUrl = String(req.query.url || '').trim();
   if (!rawUrl) return res.status(400).json({ error: 'Missing url parameter' });
@@ -2055,11 +3136,14 @@ app.get(['/api/pdf_proxy', '/pdf'], async (req: Request, res: Response) => {
       if (upstream.status === 503) return res.status(503).json({ error: 'Vidyagram PDF server returned 503.' });
       const j = (await upstream.json().catch(() => null)) as { state?: number; msg?: string; message?: string; data?: { url?: string; fileName?: string } } | null;
       if (isUpstreamUnauthorized(upstream.status, j)) {
-        const relogged = await reloginSessionWithStoredCreds(session);
-        if (!relogged) {
+        const relogState = await reloginSessionWithStoredCreds(session);
+        if (relogState === 'auth_rejected') {
           invalidateSession(session);
           clearSessionCookie(res);
-          return res.status(401).json({ sessionExpired: true, error: j?.msg || j?.message || 'Session terminated.' });
+          return res.status(401).json({ sessionExpired: true, error: j?.msg || j?.message || 'Vidyagram rejected your saved login.' });
+        }
+        if (relogState === 'transient_error') {
+          return res.status(503).json({ error: 'Vidyagram is temporarily unreachable. Please retry.' });
         }
       }
       const resolved = String(j?.data?.url || '').trim();
@@ -2190,8 +3274,28 @@ app.get(['/video', '/api/video_proxy'], async (req: Request, res: Response) => {
 app.get('/api/img_proxy', async (req: Request, res: Response) => {
   const rawUrl = String(req.query.url || '').trim();
   if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return res.status(400).send('Invalid url');
+  let parsed: URL;
   try {
-    const response = await fetchWithTimeout(rawUrl, { headers: { 'User-Agent': UPSTREAM_HEADERS['User-Agent'], Accept: 'image/*,*/*;q=0.8' } }, 10000);
+    parsed = new URL(rawUrl);
+  } catch {
+    return res.status(400).send('Invalid url');
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    parsed.protocol !== 'http:' && parsed.protocol !== 'https:' ||
+    host === 'localhost' ||
+    host === '::1' ||
+    host === '0.0.0.0' ||
+    /^127\./.test(host) ||
+    /^10\./.test(host) ||
+    /^169\.254\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+  ) {
+    return res.status(400).send('Blocked url');
+  }
+  try {
+    const response = await fetchWithTimeout(parsed.toString(), { headers: { 'User-Agent': UPSTREAM_HEADERS['User-Agent'], Accept: 'image/*,*/*;q=0.8' } }, 10000);
     if (!response.ok) return res.status(response.status).send('Image fetch failed');
     const ct = response.headers.get('content-type') || 'image/jpeg';
     if (!ct.startsWith('image/')) return res.status(404).send('Not an image');
