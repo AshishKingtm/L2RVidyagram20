@@ -12,6 +12,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
+app.set('trust proxy', 1);
 const PORT = 3000;
 
 app.use(express.json({ limit: '2mb' }));
@@ -59,6 +60,7 @@ function getPersistentSessionSecret(): string {
 }
 
 const SESSION_COOKIE_NAME = 'l2r_remember_token';
+const VAULT_COOKIE_NAME = 'l2r_session_vault';
 const DEVICE_COOKIE_NAME = 'l2r_device_id';
 // Chrome caps persistent cookie Max-Age at 400 days; we re-issue on every /api/auth/session check so it rolls forward permanently.
 const PERMANENT_COOKIE_MAX_AGE_SECS = 400 * 24 * 60 * 60;
@@ -104,12 +106,37 @@ const VIDYAGRAM_API_BASE = String(process.env.VIDYAGRAM_API_BASE || 'https://bac
   .replace(/\/+$/, '');
 const VIDYAGRAM_CUSTOMER_ID = Number(process.env.VIDYAGRAM_CUSTOMER_ID || 781);
 
-const UPSTREAM_HEADERS = {
-  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+const UPSTREAM_HEADERS: Record<string, string> = {
   Origin: VIDYAGRAM_SITE_URL,
   Referer: `${VIDYAGRAM_SITE_URL}/`,
   Accept: 'application/json, text/plain, */*'
 };
+
+function isCloudflareBlockHtml(status: number, contentType: string, bodySnippet: string): boolean {
+  if (status !== 403 && status !== 503) return false;
+  if (!/text\/html/i.test(contentType) && !/<!doctype html|<html/i.test(bodySnippet)) return false;
+  return /cloudflare|attention required|cf-error|just a moment|checking your browser/i.test(bodySnippet);
+}
+
+function stripHeaderCaseInsensitive(headers: HeadersInit | undefined, namesToStrip: string[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  const stripSet = new Set(namesToStrip.map((n) => n.toLowerCase()));
+  if (!headers) return out;
+  if (headers instanceof Headers) {
+    headers.forEach((v, k) => {
+      if (!stripSet.has(k.toLowerCase())) out[k] = v;
+    });
+  } else if (Array.isArray(headers)) {
+    for (const [k, v] of headers) {
+      if (!stripSet.has(k.toLowerCase())) out[k] = v;
+    }
+  } else {
+    for (const [k, v] of Object.entries(headers)) {
+      if (v !== undefined && !stripSet.has(k.toLowerCase())) out[k] = String(v);
+    }
+  }
+  return out;
+}
 
 interface NormalizedBatch {
   id: string;
@@ -274,8 +301,23 @@ function verifySessionJwt(token: string): SessionJwtPayload | null {
   }
 }
 
-function appendHttpOnlyCookie(res: Response, name: string, value: string, maxAgeSecs?: number) {
-  const attrs = [`${name}=${encodeURIComponent(value)}`, 'Path=/', 'HttpOnly', 'Secure', 'SameSite=None', 'Partitioned'];
+function isSecureRequest(req?: Request): boolean {
+  if (!req) return true;
+  if (req.secure) return true;
+  const fwdProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  if (fwdProto === 'https') return true;
+  const origin = String(req.headers.origin || '').trim().toLowerCase();
+  if (origin.startsWith('https://')) return true;
+  const host = getRequestHost(req);
+  if (/^(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?$/i.test(host)) return false;
+  return true;
+}
+
+function appendHttpOnlyCookie(res: Response, name: string, value: string, maxAgeSecs?: number, req?: Request) {
+  const secure = isSecureRequest(req);
+  const attrs = secure
+    ? [`${name}=${encodeURIComponent(value)}`, 'Path=/', 'HttpOnly', 'Secure', 'SameSite=None', 'Partitioned']
+    : [`${name}=${encodeURIComponent(value)}`, 'Path=/', 'HttpOnly', 'SameSite=Lax'];
   if (typeof maxAgeSecs === 'number') {
     attrs.push(`Max-Age=${Math.max(0, Math.floor(maxAgeSecs))}`);
     attrs.push(`Expires=${new Date(Date.now() + maxAgeSecs * 1000).toUTCString()}`);
@@ -283,8 +325,82 @@ function appendHttpOnlyCookie(res: Response, name: string, value: string, maxAge
   res.append('Set-Cookie', attrs.join('; '));
 }
 
-function clearSessionCookie(res: Response) {
-  appendHttpOnlyCookie(res, SESSION_COOKIE_NAME, '', 0);
+interface VaultPayload {
+  s: string; // sessionId
+  d: string; // deviceId
+  u: string; // userId
+  l: string; // loginId
+  f: string; // firstName
+  t?: string; // upstream Vidyagram token (omitted if cookie size would exceed limit)
+  c?: string; // encrypted Vidyagram credentials (encCreds)
+  a?: string; // createdAt ISO
+}
+
+function encryptVaultBlob(payload: VaultPayload): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', CRED_ENC_KEY, iv);
+  const enc = Buffer.concat([cipher.update(JSON.stringify(payload), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString('base64url')}.${tag.toString('base64url')}.${enc.toString('base64url')}`;
+}
+
+function decryptVaultBlob(blob?: string): VaultPayload | null {
+  if (!blob) return null;
+  try {
+    const [ivB64, tagB64, dataB64] = blob.split('.');
+    if (!ivB64 || !tagB64 || !dataB64) return null;
+    const decipher = crypto.createDecipheriv('aes-256-gcm', CRED_ENC_KEY, Buffer.from(ivB64, 'base64url'));
+    decipher.setAuthTag(Buffer.from(tagB64, 'base64url'));
+    const plain = Buffer.concat([
+      decipher.update(Buffer.from(dataB64, 'base64url')),
+      decipher.final()
+    ]).toString('utf8');
+    const parsed = JSON.parse(plain) as Partial<VaultPayload>;
+    if (!parsed.s || !parsed.d || !parsed.u || !parsed.l) return null;
+    return {
+      s: String(parsed.s),
+      d: String(parsed.d),
+      u: String(parsed.u),
+      l: String(parsed.l),
+      f: String(parsed.f || parsed.l),
+      ...(parsed.t ? { t: String(parsed.t) } : {}),
+      ...(parsed.c ? { c: String(parsed.c) } : {}),
+      ...(parsed.a ? { a: String(parsed.a) } : {})
+    };
+  } catch {
+    return null;
+  }
+}
+
+function buildVaultCookieValue(session: SessionRecord): string {
+  const withToken: VaultPayload = {
+    s: session.sessionId,
+    d: session.deviceId,
+    u: session.userId,
+    l: session.loginId,
+    f: session.firstName,
+    ...(session.token ? { t: session.token } : {}),
+    ...(session.encCreds ? { c: session.encCreds } : {}),
+    a: session.createdAt
+  };
+  const encodedWithToken = encryptVaultBlob(withToken);
+  // Keep well under the browser 4096-byte cookie limit; if too big, drop token and keep encCreds so server can auto re-login.
+  if (encodedWithToken.length <= 3500) return encodedWithToken;
+  const compact: VaultPayload = {
+    s: session.sessionId,
+    d: session.deviceId,
+    u: session.userId,
+    l: session.loginId,
+    f: session.firstName,
+    ...(session.encCreds ? { c: session.encCreds } : {}),
+    a: session.createdAt
+  };
+  return encryptVaultBlob(compact);
+}
+
+function clearSessionCookie(res: Response, req?: Request) {
+  appendHttpOnlyCookie(res, SESSION_COOKIE_NAME, '', 0, req);
+  appendHttpOnlyCookie(res, VAULT_COOKIE_NAME, '', 0, req);
 }
 
 function getOrCreateDeviceId(req: Request): string {
@@ -294,7 +410,7 @@ function getOrCreateDeviceId(req: Request): string {
   return crypto.randomUUID();
 }
 
-function setSessionCookies(res: Response, session: SessionRecord) {
+function setSessionCookies(res: Response, session: SessionRecord, req?: Request) {
   const nowSec = Math.floor(Date.now() / 1000);
   const expSec = nowSec + PERMANENT_COOKIE_MAX_AGE_SECS;
   const jwt = signSessionJwt({
@@ -305,8 +421,12 @@ function setSessionCookies(res: Response, session: SessionRecord) {
     iat: nowSec,
     exp: expSec
   });
-  appendHttpOnlyCookie(res, SESSION_COOKIE_NAME, jwt, PERMANENT_COOKIE_MAX_AGE_SECS);
-  appendHttpOnlyCookie(res, DEVICE_COOKIE_NAME, session.deviceId, DEVICE_COOKIE_MAX_AGE_SECS);
+  appendHttpOnlyCookie(res, SESSION_COOKIE_NAME, jwt, PERMANENT_COOKIE_MAX_AGE_SECS, req);
+  appendHttpOnlyCookie(res, DEVICE_COOKIE_NAME, session.deviceId, DEVICE_COOKIE_MAX_AGE_SECS, req);
+  const vaultVal = buildVaultCookieValue(session);
+  if (vaultVal.length <= 3800) {
+    appendHttpOnlyCookie(res, VAULT_COOKIE_NAME, vaultVal, PERMANENT_COOKIE_MAX_AGE_SECS, req);
+  }
 }
 
 function ensurePermanentSession(session: SessionRecord): boolean {
@@ -415,6 +535,36 @@ function pruneExpiredSessions() {
   if (changed) saveUserStore();
 }
 
+function restoreSessionFromVaultCookie(
+  cookies: Record<string, string>,
+  expectedJwt?: SessionJwtPayload | null
+): SessionRecord | null {
+  const rawVault = String(cookies[VAULT_COOKIE_NAME] || '').trim();
+  if (!rawVault) return null;
+  const vault = decryptVaultBlob(rawVault);
+  if (!vault) return null;
+  if (expectedJwt && (vault.s !== expectedJwt.sid || vault.u !== expectedJwt.sub)) {
+    return null;
+  }
+  const nowIso = new Date().toISOString();
+  const restored: SessionRecord = {
+    sessionId: vault.s,
+    deviceId: vault.d,
+    userId: vault.u,
+    loginId: vault.l,
+    firstName: vault.f || vault.l,
+    token: vault.t || '',
+    ...(vault.c ? { encCreds: vault.c } : {}),
+    enrolledIds: userStore.enrolledByUser[vault.u] || [],
+    permanent: true,
+    createdAt: vault.a || nowIso,
+    lastActiveAt: nowIso
+  };
+  userStore.sessions[restored.sessionId] = restored;
+  saveUserStore();
+  return restored;
+}
+
 function resolveSessionDetailsFromReq(req: Request): {
   session: SessionRecord | null;
   reason: 'ok' | 'missing' | 'invalid';
@@ -426,13 +576,22 @@ function resolveSessionDetailsFromReq(req: Request): {
     const payload = verifySessionJwt(cookieToken);
     if (payload) {
       const stored = userStore.sessions[payload.sid];
-      if (!stored) return { session: null, reason: 'invalid' };
-      if (stored.userId !== payload.sub || (stored.deviceId && stored.deviceId !== payload.did)) {
-        return { session: null, reason: 'invalid' };
+      if (stored && stored.userId === payload.sub && (!stored.deviceId || stored.deviceId === payload.did)) {
+        if (ensurePermanentSession(stored)) saveUserStore();
+        return { session: stored, reason: 'ok' };
       }
-      if (ensurePermanentSession(stored)) saveUserStore();
-      return { session: stored, reason: 'ok' };
+      if (!stored) {
+        const restored = restoreSessionFromVaultCookie(cookies, payload);
+        if (restored) return { session: restored, reason: 'ok' };
+      }
+      return { session: null, reason: 'invalid' };
     }
+  }
+
+  // Fallback directly to encrypted HttpOnly vault cookie if present (e.g. server restarted/scaled)
+  const vaultRestored = restoreSessionFromVaultCookie(cookies, null);
+  if (vaultRestored) {
+    return { session: vaultRestored, reason: 'ok' };
   }
 
   const authHeader = String(req.headers.authorization || '').trim();
@@ -453,7 +612,7 @@ function resolveSessionDetailsFromReq(req: Request): {
       (req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>).sessionId : '') ||
       ''
   ).trim();
-  if (!sessionId) return { session: null, reason: 'missing' };
+  if (!sessionId) return { session: null, reason: cookieToken ? 'invalid' : 'missing' };
 
   const stored = userStore.sessions[sessionId];
   if (!stored) return { session: null, reason: 'invalid' };
@@ -803,7 +962,13 @@ async function reloginSessionWithStoredCreds(session: SessionRecord): Promise<Re
         },
         { timeoutMs: 12000, maxRetries: 2, label: 'vidyagram/auto_relogin', logTextBody: false }
       );
-      if (upstream.status === 503 || upstream.status >= 500) return 'transient_error';
+      if (upstream.status === 403 || upstream.status === 429 || upstream.status === 503 || upstream.status >= 500) {
+        return 'transient_error';
+      }
+      const ct = upstream.headers.get('content-type') || '';
+      if (!ct.includes('application/json') && /text\/html/i.test(ct)) {
+        return 'transient_error';
+      }
       const json = (await upstream.json().catch(() => null)) as {
         state?: number;
         msg?: string;
@@ -814,10 +979,9 @@ async function reloginSessionWithStoredCreds(session: SessionRecord): Promise<Re
       const innerData = json.data && typeof json.data === 'object' ? json.data : null;
       const stateNum = Number(json.state ?? upstream.status);
       if (innerData?.requiresOtp) return 'auth_rejected';
-      if (upstream.status === 401 || stateNum === 401) return 'auth_rejected';
       if (!upstream.ok || stateNum !== 200 || !innerData) {
         const msgText = String(json.msg || json.message || '');
-        if (/invalid|wrong|incorrect|password|not found|blocked|disabled/i.test(msgText)) {
+        if (/invalid credentials|wrong password|incorrect password|password is incorrect|user not found|account blocked|account disabled|blocked|disabled/i.test(msgText)) {
           return 'auth_rejected';
         }
         return 'transient_error';
@@ -865,6 +1029,7 @@ async function tryRefreshSessionToken(session: SessionRecord, force = false): Pr
         if (newToken) {
           session.token = newToken;
           touchSessionActivity(session);
+          userStore.sessions[session.sessionId] = session;
           saveUserStore();
           return 'ok';
         }
@@ -872,12 +1037,11 @@ async function tryRefreshSessionToken(session: SessionRecord, force = false): Pr
     } catch {}
   }
 
+  // Automatically mint a fresh Vidyagram session token using stored encrypted credentials.
+  // Never destroy the user's app session automatically — only explicit Logout does.
   const relogged = await reloginSessionWithStoredCreds(session);
   if (relogged === 'ok') return 'ok';
-  if (relogged === 'auth_rejected') {
-    invalidateSession(session);
-    return 'auth_rejected';
-  }
+  if (relogged === 'auth_rejected') return 'auth_rejected';
 
   if (!force && session.token) return 'ok';
   return 'transient_error';
@@ -1033,17 +1197,21 @@ async function fetchWith503Retry(
 ): Promise<globalThis.Response> {
   const { timeoutMs = 12000, maxRetries = 3, label = 'vidyagram', logTextBody = false, signal } = options;
   const safeUrl = sanitizeUrlForLog(url);
+  let activeInit: RequestInit = init;
+  let cfFallbackAttempted = 0;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    const res = await fetchWithTimeout(url, init, timeoutMs, signal);
+    const res = await fetchWithTimeout(url, activeInit, timeoutMs, signal);
     const ct = res.headers.get('content-type') || '';
     const isTextLike = /^(text\/|application\/(json|javascript|xml|vnd\.apple\.mpegurl|x-mpegurl))/i.test(ct) || ct === '';
+    let rawSnippet = '';
 
     if (!res.ok || logTextBody) {
       let bodyLog = '';
       if (isTextLike) {
         try {
-          bodyLog = sanitizeBodyForLog(await res.clone().text());
+          rawSnippet = await res.clone().text();
+          bodyLog = sanitizeBodyForLog(rawSnippet);
         } catch {
           bodyLog = '[unreadable body]';
         }
@@ -1054,6 +1222,21 @@ async function fetchWith503Retry(
         headers: sanitizeHeadersForLog(res.headers),
         ...(bodyLog ? { body: bodyLog } : {})
       });
+    }
+
+    // If a WAF/Cloudflare HTML 403 occurs, retry once stripping User-Agent and then Origin/Referer
+    if (res.status === 403 && cfFallbackAttempted < 2 && isCloudflareBlockHtml(res.status, ct, rawSnippet)) {
+      try {
+        await res.body?.cancel();
+      } catch {}
+      cfFallbackAttempted += 1;
+      const stripList = cfFallbackAttempted === 1 ? ['user-agent'] : ['user-agent', 'origin', 'referer'];
+      activeInit = {
+        ...activeInit,
+        headers: stripHeaderCaseInsensitive(activeInit.headers, stripList)
+      };
+      attempt -= 1;
+      continue;
     }
 
     if (res.status !== 503 || attempt >= maxRetries) return res;
@@ -1228,15 +1411,33 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
       return res.status(503).json({ success: false, msg: 'Vidyagram server returned 503. Please try again.' });
     }
 
-    const json = (await upstream.json().catch(() => null)) as {
+    const rawText = await upstream.text().catch(() => '');
+    interface LoginJson {
       state?: number;
       msg?: string;
       message?: string;
       error?: string;
       data?: Record<string, unknown> | null;
-    } | null;
+    }
+    const json = ((): LoginJson | null => {
+      if (!rawText) return null;
+      try {
+        return JSON.parse(rawText) as LoginJson;
+      } catch {
+        return null;
+      }
+    })();
 
-    if (!json) return res.status(502).json({ success: false, msg: `Unexpected response (${upstream.status}).` });
+    if (!json) {
+      const ct = upstream.headers.get('content-type') || '';
+      if (isCloudflareBlockHtml(upstream.status, ct, rawText)) {
+        return res.status(502).json({
+          success: false,
+          msg: 'Vidyagram firewall temporarily blocked this login request (403). Please try again in a moment.'
+        });
+      }
+      return res.status(502).json({ success: false, msg: `Unexpected response (${upstream.status}).` });
+    }
     const innerData = json.data && typeof json.data === 'object' ? json.data : null;
 
     if (innerData?.requiresOtp && innerData?.preAuthToken) {
@@ -1256,7 +1457,7 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
     if (!session) return res.status(502).json({ success: false, msg: 'No auth token returned.' });
 
     enrollUserInGlobalCatalog(session.userId);
-    setSessionCookies(res, session);
+    setSessionCookies(res, session, req);
     return res.json({ success: true, session: serializePublicSession(session), enrolledIds: session.enrolledIds, batches: getGlobalBatches() });
   } catch (err: unknown) {
     return res.status(502).json({ success: false, msg: (err as Error).message || 'Login server error.' });
@@ -1279,7 +1480,23 @@ app.post('/api/auth/verify_otp', async (req: Request, res: Response) => {
     );
     if (upstream.status === 503) return res.status(503).json({ success: false, msg: 'Vidyagram server returned 503.' });
 
-    const json = (await upstream.json().catch(() => null)) as { state?: number; msg?: string; data?: Record<string, unknown> | null } | null;
+    const rawText = await upstream.text().catch(() => '');
+    interface OtpJson {
+      state?: number;
+      msg?: string;
+      data?: Record<string, unknown> | null;
+    }
+    const json = ((): OtpJson | null => {
+      if (!rawText) return null;
+      try {
+        return JSON.parse(rawText) as OtpJson;
+      } catch {
+        return null;
+      }
+    })();
+    if (!json && isCloudflareBlockHtml(upstream.status, upstream.headers.get('content-type') || '', rawText)) {
+      return res.status(502).json({ success: false, msg: 'Vidyagram firewall temporarily blocked OTP verification (403). Please try again.' });
+    }
     if (!upstream.ok || !json?.data) return res.status(401).json({ success: false, msg: json?.msg || 'Wrong OTP.' });
 
     const deviceId = getOrCreateDeviceId(req);
@@ -1287,7 +1504,7 @@ app.post('/api/auth/verify_otp', async (req: Request, res: Response) => {
     if (!session) return res.status(502).json({ success: false, msg: 'No auth token returned.' });
 
     enrollUserInGlobalCatalog(session.userId);
-    setSessionCookies(res, session);
+    setSessionCookies(res, session, req);
     return res.json({ success: true, session: serializePublicSession(session), enrolledIds: session.enrolledIds, batches: getGlobalBatches() });
   } catch (err: unknown) {
     return res.status(502).json({ success: false, msg: (err as Error).message || 'OTP verification failed.' });
@@ -1297,35 +1514,39 @@ app.post('/api/auth/verify_otp', async (req: Request, res: Response) => {
 app.get('/api/auth/session', async (req: Request, res: Response) => {
   const { session, reason } = resolveSessionDetailsFromReq(req);
   if (!session) {
-    if (reason === 'invalid') clearSessionCookie(res);
+    if (reason === 'invalid') clearSessionCookie(res, req);
     return res.status(401).json({ success: false, authenticated: false, sessionExpired: reason === 'invalid', reason });
   }
 
-  const refreshState = await tryRefreshSessionToken(session, false);
+  // Always roll the permanent HttpOnly cookies forward after refreshing/re-logging in
+  const refreshState = await tryRefreshSessionToken(session, !session.token);
+  let reauthWarning: string | undefined;
   if (refreshState === 'auth_rejected') {
-    clearSessionCookie(res);
-    return res.status(401).json({ success: false, authenticated: false, sessionExpired: true, reason: 'expired', msg: 'Vidyagram rejected your saved login. Please sign in again.' });
+    reauthWarning = 'Your Vidyagram password may have changed. Cached batches stay available until you re-login.';
   }
 
-  // Always roll the permanent HttpOnly cookie window forward on session restore
-  setSessionCookies(res, session);
-
   try {
-    const checkRes = await fetchVidyagramWith401Retry(
+    let checkRes = await fetchVidyagramWith401Retry(
       session,
       `${VIDYAGRAM_API_BASE}/courses/my-courses`,
       (headers) => ({ method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ userId: session.userId }) }),
       { timeoutMs: 10000, maxRetries: 1, label: 'vidyagram/session_check', logTextBody: false }
     );
-    const checkJson = await checkRes.json().catch(() => null);
+    let checkJson = await checkRes.json().catch(() => null);
     if (isUpstreamUnauthorized(checkRes.status, checkJson as { state?: unknown; msg?: string; message?: string } | null)) {
       const relogState = await reloginSessionWithStoredCreds(session);
-      if (relogState === 'auth_rejected') {
-        invalidateSession(session);
-        clearSessionCookie(res);
-        return res.status(401).json({ success: false, authenticated: false, sessionExpired: true, reason: 'expired', msg: 'Vidyagram rejected your saved login. Please sign in again.' });
+      if (relogState === 'ok') {
+        checkRes = await fetchWith503Retry(
+          `${VIDYAGRAM_API_BASE}/courses/my-courses`,
+          { method: 'POST', headers: { ...buildAuthHeaders(session), 'Content-Type': 'application/json' }, body: JSON.stringify({ userId: session.userId }) },
+          { timeoutMs: 10000, maxRetries: 1, label: 'vidyagram/session_check_retry', logTextBody: false }
+        );
+        checkJson = await checkRes.json().catch(() => null);
+      } else if (relogState === 'auth_rejected') {
+        reauthWarning = 'Your Vidyagram password may have changed. Cached batches stay available until you re-login.';
       }
-    } else if (checkRes.ok && checkJson) {
+    }
+    if (checkRes.ok && checkJson) {
       const batches = extractMyCourses(checkJson);
       syncUserBatchEnrollments(session.userId, batches);
       myCoursesCache.set(session.sessionId, { batches: getPermanentBatchesForUser(session.userId, batches), fetchedAt: Date.now() });
@@ -1335,6 +1556,7 @@ app.get('/api/auth/session', async (req: Request, res: Response) => {
   enrollUserInGlobalCatalog(session.userId);
   touchSessionActivity(session);
   saveUserStore();
+  setSessionCookies(res, session, req);
 
   const cachedGlobal = myCoursesCache.get(session.sessionId)?.batches || [];
   return res.json({
@@ -1342,7 +1564,8 @@ app.get('/api/auth/session', async (req: Request, res: Response) => {
     authenticated: true,
     session: serializePublicSession(session),
     enrolledIds: userStore.enrolledByUser[session.userId] || session.enrolledIds || [],
-    batches: getGlobalBatches(cachedGlobal)
+    batches: getGlobalBatches(cachedGlobal),
+    ...(reauthWarning ? { reauthWarning } : {})
   });
 });
 
@@ -1355,7 +1578,7 @@ app.post('/api/auth/logout', async (req: Request, res: Response) => {
     }
     invalidateSession(session);
   }
-  clearSessionCookie(res);
+  clearSessionCookie(res, req);
   return res.json({ success: true });
 });
 
@@ -1379,14 +1602,16 @@ app.all('/api/user/sync', (req: Request, res: Response) => {
 app.get('/api/batches', async (req: Request, res: Response) => {
   const { session, reason } = resolveSessionDetailsFromReq(req);
   if (!session) {
-    if (reason === 'invalid') clearSessionCookie(res);
+    if (reason === 'invalid') clearSessionCookie(res, req);
     return res.status(401).json({ sessionExpired: true, error: 'Please sign in first.' });
   }
 
+  const initialToken = session.token;
+  setSessionCookies(res, session, req);
+  const permanentFallback = getPermanentBatchesForUser(session.userId);
   const refreshState = await tryRefreshSessionToken(session, false);
-  if (refreshState === 'auth_rejected') {
-    clearSessionCookie(res);
-    return res.status(401).json({ sessionExpired: true, error: 'Vidyagram rejected your saved login. Please sign in again.' });
+  if (refreshState === 'auth_rejected' && permanentFallback.length > 0) {
+    return res.json({ new: permanentFallback, total: permanentFallback.length, stale: true });
   }
 
   const forceRefresh = req.query.force === '1';
@@ -1395,8 +1620,6 @@ app.get('/api/batches', async (req: Request, res: Response) => {
     const mergedCached = getPermanentBatchesForUser(session.userId, cached.batches);
     return res.json({ new: mergedCached, total: mergedCached.length });
   }
-
-  const permanentFallback = getPermanentBatchesForUser(session.userId);
 
   try {
     let upstream = await fetchVidyagramWith401Retry(
@@ -1414,14 +1637,9 @@ app.get('/api/batches', async (req: Request, res: Response) => {
     let json = await upstream.json().catch(() => null);
     if (isUpstreamUnauthorized(upstream.status, json as { state?: unknown; msg?: string; message?: string } | null)) {
       const relogState = await reloginSessionWithStoredCreds(session);
-      if (relogState === 'auth_rejected') {
-        invalidateSession(session);
-        clearSessionCookie(res);
-        return res.status(401).json({ sessionExpired: true, error: 'Vidyagram rejected your saved login. Please sign in again.' });
-      }
-      if (relogState === 'transient_error') {
+      if (relogState !== 'ok') {
         if (permanentFallback.length > 0) return res.json({ new: permanentFallback, total: permanentFallback.length, stale: true });
-        return res.status(503).json({ error: 'Vidyagram is temporarily unreachable. Please retry.' });
+        return res.status(503).json({ error: 'Vidyagram session is refreshing. Please retry in a moment.' });
       }
       upstream = await fetchWith503Retry(
         `${VIDYAGRAM_API_BASE}/courses/my-courses`,
@@ -1429,6 +1647,10 @@ app.get('/api/batches', async (req: Request, res: Response) => {
         { timeoutMs: 12000, maxRetries: 1, label: 'vidyagram/my-courses_retry', logTextBody: false }
       );
       json = await upstream.json().catch(() => null);
+    }
+
+    if (session.token && session.token !== initialToken) {
+      setSessionCookies(res, session, req);
     }
 
     if (!upstream.ok || !json) {
@@ -1589,7 +1811,8 @@ async function fetchTopicAndSectionContents(
 
     if (classesRes.status === 503) return { items: [], errorStatus: 503, errorMsg: 'Vidyagram server returned 503.' };
 
-    const classesJson = (await classesRes.json().catch(() => null)) as {
+    let activeClassesRes = classesRes;
+    let classesJson = (await activeClassesRes.json().catch(() => null)) as {
       state?: number;
       msg?: string;
       message?: string;
@@ -1597,15 +1820,17 @@ async function fetchTopicAndSectionContents(
       classes?: VidyagramClassObj[];
     } | null;
 
-    if (isUpstreamUnauthorized(classesRes.status, classesJson)) {
+    if (isUpstreamUnauthorized(activeClassesRes.status, classesJson)) {
       const relogState = await reloginSessionWithStoredCreds(session);
-      if (relogState === 'auth_rejected') {
-        invalidateSession(session);
-        return { items: [], errorStatus: 401, errorMsg: classesJson?.msg || classesJson?.message || 'Vidyagram rejected your saved login.' };
+      if (relogState !== 'ok') {
+        return { items: [], errorStatus: 503, errorMsg: 'Vidyagram session is refreshing. Please retry in a moment.' };
       }
-      if (relogState === 'transient_error') {
-        return { items: [], errorStatus: 503, errorMsg: 'Vidyagram is temporarily unreachable. Please retry.' };
-      }
+      activeClassesRes = await fetchWith503Retry(
+        `${VIDYAGRAM_API_BASE}/topics/${encodeURIComponent(topicId)}/classes?courseId=${encodeURIComponent(courseId)}&userId=${encodeURIComponent(session.userId)}`,
+        { headers: buildAuthHeaders(session) },
+        { timeoutMs: 12000, maxRetries: 1, label: 'vidyagram/topic_classes_retry', logTextBody: false }
+      );
+      classesJson = (await activeClassesRes.json().catch(() => null)) as typeof classesJson;
     }
 
     const rawClasses: VidyagramClassObj[] = Array.isArray(classesJson?.data)
@@ -1659,7 +1884,8 @@ async function fetchTopicAndSectionContents(
 
   if (tsRes.status === 503) return { items: [], errorStatus: 503, errorMsg: 'Vidyagram server returned 503.' };
 
-  const tsJson = (await tsRes.json().catch(() => null)) as {
+  let activeTsRes = tsRes;
+  let tsJson = (await activeTsRes.json().catch(() => null)) as {
     state?: number;
     msg?: string;
     message?: string;
@@ -1667,15 +1893,17 @@ async function fetchTopicAndSectionContents(
     topics?: VidyagramTopicObj[];
   } | null;
 
-  if (isUpstreamUnauthorized(tsRes.status, tsJson)) {
+  if (isUpstreamUnauthorized(activeTsRes.status, tsJson)) {
     const relogState = await reloginSessionWithStoredCreds(session);
-    if (relogState === 'auth_rejected') {
-      invalidateSession(session);
-      return { items: [], errorStatus: 401, errorMsg: tsJson?.msg || tsJson?.message || 'Vidyagram rejected your saved login.' };
+    if (relogState !== 'ok') {
+      return { items: [], errorStatus: 503, errorMsg: 'Vidyagram session is refreshing. Please retry in a moment.' };
     }
-    if (relogState === 'transient_error') {
-      return { items: [], errorStatus: 503, errorMsg: 'Vidyagram is temporarily unreachable. Please retry.' };
-    }
+    activeTsRes = await fetchWith503Retry(
+      `${VIDYAGRAM_API_BASE}/topic-and-section?courseId=${encodeURIComponent(courseId)}&userId=${encodeURIComponent(session.userId)}`,
+      { headers: buildAuthHeaders(session) },
+      { timeoutMs: 12000, maxRetries: 1, label: 'vidyagram/topic_section_retry', logTextBody: false }
+    );
+    tsJson = (await activeTsRes.json().catch(() => null)) as typeof tsJson;
   }
 
   const topics: VidyagramTopicObj[] = tsJson?.data?.topics || tsJson?.topics || [];
@@ -1756,7 +1984,6 @@ async function fetchTopicAndSectionContents(
 app.get('/api/batch/:batchId/videos', async (req: Request, res: Response) => {
   const session = resolveSessionFromReq(req);
   if (!session) {
-    clearSessionCookie(res);
     return res.status(401).json({ sessionExpired: true, error: 'Please sign in first.' });
   }
   const batchId = String(req.params.batchId || '').trim();
@@ -1769,14 +1996,10 @@ app.get('/api/batch/:batchId/videos', async (req: Request, res: Response) => {
 app.get(['/api/folder_contents', '/get/folder_contentsv3'], async (req: Request, res: Response) => {
   const { session, reason } = resolveSessionDetailsFromReq(req);
   if (!session) {
-    if (reason === 'invalid') clearSessionCookie(res);
+    if (reason === 'invalid') clearSessionCookie(res, req);
     return res.status(401).json({ status: 401, sessionExpired: true, error: 'Please sign in first.' });
   }
-  const refreshState = await tryRefreshSessionToken(session, false);
-  if (refreshState === 'auth_rejected') {
-    clearSessionCookie(res);
-    return res.status(401).json({ status: 401, sessionExpired: true, error: 'Vidyagram rejected your saved login.' });
-  }
+  await tryRefreshSessionToken(session, false);
 
   const courseId = String(req.query.course_id || req.query.batch_id || req.query.id || '').trim();
   const parentId = String(req.query.parent_id || '-1').trim();
@@ -1829,7 +2052,7 @@ app.get(['/api/folder_contents', '/get/folder_contentsv3'], async (req: Request,
 
     if (upstream.status === 503) return res.status(503).json({ status: 503, error: 'Vidyagram server returned 503.' });
 
-    const json = (await upstream.json().catch(() => null)) as {
+    let json = (await upstream.json().catch(() => null)) as {
       state?: number;
       msg?: string;
       message?: string;
@@ -1843,14 +2066,17 @@ app.get(['/api/folder_contents', '/get/folder_contentsv3'], async (req: Request,
 
     if (isUpstreamUnauthorized(upstream.status, json)) {
       const relogState = await reloginSessionWithStoredCreds(session);
-      if (relogState === 'auth_rejected') {
-        invalidateSession(session);
-        clearSessionCookie(res);
-        return res.status(401).json({ status: 401, sessionExpired: true, error: json?.msg || json?.message || 'Vidyagram rejected your saved login.' });
+      if (relogState !== 'ok') {
+        const mappedVideos = parentId === '-1' ? listBatchMediaItems(courseId) : [];
+        if (mappedVideos.length > 0) return res.json({ status: 200, message: 'Success', data: mappedVideos, path: [] });
+        return res.status(503).json({ status: 503, error: 'Vidyagram session is refreshing. Please retry in a moment.' });
       }
-      if (relogState === 'transient_error') {
-        return res.status(503).json({ status: 503, error: 'Vidyagram is temporarily unreachable. Please retry.' });
-      }
+      upstream = await fetchWith503Retry(
+        `${VIDYAGRAM_API_BASE}/courses/${encodeURIComponent(courseId)}/folder?${query.toString()}`,
+        { headers: buildAuthHeaders(session) },
+        { timeoutMs: 12000, maxRetries: 1, label: 'vidyagram/folder_retry', logTextBody: false }
+      );
+      json = (await upstream.json().catch(() => null)) as typeof json;
     }
 
     const stateNum = Number(json?.state ?? upstream.status);
@@ -1901,8 +2127,7 @@ app.get(['/api/folder_contents', '/get/folder_contentsv3'], async (req: Request,
 app.get('/api/course_extras', async (req: Request, res: Response) => {
   const { session } = resolveSessionDetailsFromReq(req);
   if (!session) return res.status(401).json({ live: [], recent: [], tests: [], sessionExpired: true, error: 'Login required.' });
-  const refreshState = await tryRefreshSessionToken(session, false);
-  if (refreshState === 'auth_rejected') return res.status(401).json({ live: [], recent: [], tests: [], sessionExpired: true, error: 'Vidyagram rejected your saved login.' });
+  await tryRefreshSessionToken(session, false);
 
   const courseId = String(req.query.course_id || req.query.batch_id || req.query.id || '').trim();
   if (!courseId) return res.status(400).json({ live: [], recent: [], tests: [], error: 'course_id is required' });
@@ -1910,17 +2135,22 @@ app.get('/api/course_extras', async (req: Request, res: Response) => {
   const access = await verifyBatchAccess(session, courseId);
   if (!access.allowed) return res.status(access.status).json({ live: [], recent: [], tests: [], error: access.error });
 
+  const fetchExtrasGroup = () => Promise.all([
+    fetchWithTimeout(`${VIDYAGRAM_API_BASE}/courses/${encodeURIComponent(courseId)}/class-tabs`, { method: 'POST', headers: { ...buildAuthHeaders(session), 'Content-Type': 'application/json' }, body: JSON.stringify({ tab: 'today', limit: 50 }) }, 10000).catch(() => null),
+    fetchWithTimeout(`${VIDYAGRAM_API_BASE}/courses/${encodeURIComponent(courseId)}/class-tabs`, { method: 'POST', headers: { ...buildAuthHeaders(session), 'Content-Type': 'application/json' }, body: JSON.stringify({ tab: 'previous', limit: 50 }) }, 10000).catch(() => null),
+    fetchWithTimeout(`${VIDYAGRAM_API_BASE}/courses/${encodeURIComponent(courseId)}/tests?userId=${encodeURIComponent(session.userId)}`, { headers: buildAuthHeaders(session) }, 10000).catch(() => null)
+  ]);
+
   try {
-    const [todayRes, prevRes, testsRes] = await Promise.all([
-      fetchWithTimeout(`${VIDYAGRAM_API_BASE}/courses/${encodeURIComponent(courseId)}/class-tabs`, { method: 'POST', headers: { ...buildAuthHeaders(session), 'Content-Type': 'application/json' }, body: JSON.stringify({ tab: 'today', limit: 50 }) }, 10000).catch(() => null),
-      fetchWithTimeout(`${VIDYAGRAM_API_BASE}/courses/${encodeURIComponent(courseId)}/class-tabs`, { method: 'POST', headers: { ...buildAuthHeaders(session), 'Content-Type': 'application/json' }, body: JSON.stringify({ tab: 'previous', limit: 50 }) }, 10000).catch(() => null),
-      fetchWithTimeout(`${VIDYAGRAM_API_BASE}/courses/${encodeURIComponent(courseId)}/tests?userId=${encodeURIComponent(session.userId)}`, { headers: buildAuthHeaders(session) }, 10000).catch(() => null)
-    ]);
+    let [todayRes, prevRes, testsRes] = await fetchExtrasGroup();
 
     if (todayRes?.status === 401 || prevRes?.status === 401 || testsRes?.status === 401) {
       const refreshed = await tryRefreshSessionToken(session, true);
-      if (refreshed === 'auth_rejected') return res.status(401).json({ live: [], recent: [], tests: [], sessionExpired: true, error: 'Vidyagram rejected your saved login.' });
-      if (refreshed === 'transient_error') return res.status(503).json({ live: [], recent: [], tests: [], error: 'Vidyagram is temporarily unreachable. Please retry.' });
+      if (refreshed === 'ok') {
+        [todayRes, prevRes, testsRes] = await fetchExtrasGroup();
+      } else {
+        return res.status(503).json({ live: [], recent: [], tests: [], error: 'Vidyagram session is refreshing. Please retry in a moment.' });
+      }
     }
 
     const live: unknown[] = [];
@@ -3005,7 +3235,7 @@ async function detectStreamType(streamUrl: string): Promise<'hls' | 'mp4'> {
   if (/\.m3u8(\?|#|$)/i.test(streamUrl)) return 'hls';
   if (/\.(mp4|webm|mkv|mov|mp3|m4a|aac|ogg|wav|opus|flac)(\?|#|$)/i.test(streamUrl)) return 'mp4';
   try {
-    const probe = await fetchWithTimeout(streamUrl, { method: 'GET', headers: { 'User-Agent': UPSTREAM_HEADERS['User-Agent'], Origin: VIDYAGRAM_SITE_URL, Referer: `${VIDYAGRAM_SITE_URL}/`, Range: 'bytes=0-255' } }, 5000);
+    const probe = await fetchWithTimeout(streamUrl, { method: 'GET', headers: { Origin: VIDYAGRAM_SITE_URL, Referer: `${VIDYAGRAM_SITE_URL}/`, Range: 'bytes=0-255' } }, 5000);
     const ct = (probe.headers.get('content-type') || '').toLowerCase();
     if (ct.includes('mpegurl') || ct.includes('m3u8')) return 'hls';
     if (ct.startsWith('video/') || ct.startsWith('audio/')) return 'mp4';
@@ -3018,14 +3248,10 @@ async function detectStreamType(streamUrl: string): Promise<'hls' | 'mp4'> {
 app.get(['/api/video_details', '/get/fetchVideoDetailsById'], async (req: Request, res: Response) => {
   const { session, reason } = resolveSessionDetailsFromReq(req);
   if (!session) {
-    if (reason === 'invalid') clearSessionCookie(res);
+    if (reason === 'invalid') clearSessionCookie(res, req);
     return res.status(401).json({ success: false, sessionExpired: true, error: 'Please sign in first.' });
   }
-  const refreshState = await tryRefreshSessionToken(session, false);
-  if (refreshState === 'auth_rejected') {
-    clearSessionCookie(res);
-    return res.status(401).json({ success: false, sessionExpired: true, error: 'Vidyagram rejected your saved login.' });
-  }
+  await tryRefreshSessionToken(session, false);
 
   const courseId = String(req.query.course_id || req.query.batch_id || '').trim();
   const videoId = String(req.query.video_id || '').trim();
@@ -3060,16 +3286,17 @@ app.get(['/api/video_details', '/get/fetchVideoDetailsById'], async (req: Reques
     let j = (await upstream.json().catch(() => null)) as { state?: number; msg?: string; message?: string; url?: string; data?: { url?: string; expiresAt?: string; title?: string } } | null;
     if (isUpstreamUnauthorized(upstream.status, j)) {
       const relogState = await reloginSessionWithStoredCreds(session);
-      if (relogState === 'auth_rejected') {
-        invalidateSession(session);
-        clearSessionCookie(res);
-        return res.status(401).json({ success: false, sessionExpired: true, error: j?.msg || j?.message || 'Vidyagram rejected your saved login.' });
+      if (relogState === 'ok') {
+        upstream = await fetchWith503Retry(`${VIDYAGRAM_API_BASE}/classes/${encodeURIComponent(videoId)}/playback`, { headers: buildAuthHeaders(session) }, { timeoutMs: 12000, maxRetries: 1, label: 'vidyagram/playback_retry', logTextBody: false });
+        j = (await upstream.json().catch(() => null)) as typeof j;
+      } else if (!resolvedDirectUrl) {
+        const peerHit = await resolvePeerPlaybackStream(courseId, videoId, session.sessionId);
+        if (peerHit?.streamUrl) {
+          j = { data: { url: peerHit.streamUrl, title: peerHit.title, expiresAt: peerHit.expiresAt } };
+        } else {
+          return res.status(503).json({ success: false, error: 'Vidyagram session is refreshing. Please retry in a moment.' });
+        }
       }
-      if (relogState === 'transient_error') {
-        return res.status(503).json({ success: false, error: 'Vidyagram is temporarily unreachable. Please retry.' });
-      }
-      upstream = await fetchWith503Retry(`${VIDYAGRAM_API_BASE}/classes/${encodeURIComponent(videoId)}/playback`, { headers: buildAuthHeaders(session) }, { timeoutMs: 12000, maxRetries: 1, label: 'vidyagram/playback_retry', logTextBody: false });
-      j = (await upstream.json().catch(() => null)) as typeof j;
     }
 
     let streamUrl = String(j?.data?.url || j?.url || '').trim();
@@ -3115,8 +3342,7 @@ app.get(['/api/video_details', '/get/fetchVideoDetailsById'], async (req: Reques
 app.get(['/api/pdf_proxy', '/pdf'], async (req: Request, res: Response) => {
   const { session } = resolveSessionDetailsFromReq(req);
   if (!session) return res.status(401).json({ sessionExpired: true, error: 'Please sign in first.' });
-  const refreshState = await tryRefreshSessionToken(session, false);
-  if (refreshState === 'auth_rejected') return res.status(401).json({ sessionExpired: true, error: 'Vidyagram rejected your saved login.' });
+  await tryRefreshSessionToken(session, false);
 
   const rawUrl = String(req.query.url || '').trim();
   if (!rawUrl) return res.status(400).json({ error: 'Missing url parameter' });
@@ -3132,19 +3358,16 @@ app.get(['/api/pdf_proxy', '/pdf'], async (req: Request, res: Response) => {
     let fileName = 'vidyagram_notes.pdf';
 
     if (rawUrl.startsWith(VIDYAGRAM_API_BASE) && rawUrl.endsWith('/access')) {
-      const upstream = await fetchVidyagramWith401Retry(session, rawUrl, (headers) => ({ headers }), { timeoutMs: 12000, maxRetries: 3, label: 'vidyagram/pdf_access', logTextBody: true });
+      let upstream = await fetchVidyagramWith401Retry(session, rawUrl, (headers) => ({ headers }), { timeoutMs: 12000, maxRetries: 3, label: 'vidyagram/pdf_access', logTextBody: false });
       if (upstream.status === 503) return res.status(503).json({ error: 'Vidyagram PDF server returned 503.' });
-      const j = (await upstream.json().catch(() => null)) as { state?: number; msg?: string; message?: string; data?: { url?: string; fileName?: string } } | null;
+      let j = (await upstream.json().catch(() => null)) as { state?: number; msg?: string; message?: string; data?: { url?: string; fileName?: string } } | null;
       if (isUpstreamUnauthorized(upstream.status, j)) {
         const relogState = await reloginSessionWithStoredCreds(session);
-        if (relogState === 'auth_rejected') {
-          invalidateSession(session);
-          clearSessionCookie(res);
-          return res.status(401).json({ sessionExpired: true, error: j?.msg || j?.message || 'Vidyagram rejected your saved login.' });
+        if (relogState !== 'ok') {
+          return res.status(503).json({ error: 'Vidyagram session is refreshing. Please retry in a moment.' });
         }
-        if (relogState === 'transient_error') {
-          return res.status(503).json({ error: 'Vidyagram is temporarily unreachable. Please retry.' });
-        }
+        upstream = await fetchWith503Retry(rawUrl, { headers: buildAuthHeaders(session) }, { timeoutMs: 12000, maxRetries: 1, label: 'vidyagram/pdf_access_retry', logTextBody: false });
+        j = (await upstream.json().catch(() => null)) as typeof j;
       }
       const resolved = String(j?.data?.url || '').trim();
       if (!upstream.ok || !resolved) return res.status(upstream.status === 403 ? 403 : 404).json({ error: j?.msg || 'PDF not available.' });
@@ -3152,7 +3375,7 @@ app.get(['/api/pdf_proxy', '/pdf'], async (req: Request, res: Response) => {
       fileName = j?.data?.fileName || fileName;
     }
 
-    const pdfRes = await fetchWith503Retry(targetPdfUrl, { headers: { 'User-Agent': UPSTREAM_HEADERS['User-Agent'], Referer: `${VIDYAGRAM_SITE_URL}/` } }, { timeoutMs: 25000, maxRetries: 3, label: 'vidyagram/pdf_file', logTextBody: false });
+    const pdfRes = await fetchWith503Retry(targetPdfUrl, { headers: { Referer: `${VIDYAGRAM_SITE_URL}/` } }, { timeoutMs: 25000, maxRetries: 3, label: 'vidyagram/pdf_file', logTextBody: false });
     if (!pdfRes.ok) return res.status(pdfRes.status).json({ error: `Failed to fetch PDF (${pdfRes.status})` });
 
     res.setHeader('Content-Type', 'application/pdf');
@@ -3183,7 +3406,7 @@ app.get(['/video', '/api/video_proxy'], async (req: Request, res: Response) => {
   res.on('close', onResClose);
 
   try {
-    const baseHeaders: Record<string, string> = { 'User-Agent': UPSTREAM_HEADERS['User-Agent'], Origin: VIDYAGRAM_SITE_URL, Referer: `${VIDYAGRAM_SITE_URL}/` };
+    const baseHeaders: Record<string, string> = { Origin: VIDYAGRAM_SITE_URL, Referer: `${VIDYAGRAM_SITE_URL}/` };
     if (req.headers.range) baseHeaders.Range = req.headers.range as string;
 
     let response = await fetchWith503Retry(rawUrl, { headers: baseHeaders }, { timeoutMs: 20000, maxRetries: 3, label: 'video_proxy', logTextBody: false, signal: clientAbort.signal });
@@ -3191,7 +3414,7 @@ app.get(['/video', '/api/video_proxy'], async (req: Request, res: Response) => {
       try {
         await response.body?.cancel();
       } catch {}
-      const plainHeaders: Record<string, string> = { 'User-Agent': baseHeaders['User-Agent'] };
+      const plainHeaders: Record<string, string> = {};
       if (baseHeaders.Range) plainHeaders.Range = baseHeaders.Range;
       response = await fetchWith503Retry(rawUrl, { headers: plainHeaders }, { timeoutMs: 20000, maxRetries: 1, label: 'video_proxy_no_ref', logTextBody: false, signal: clientAbort.signal });
     }
@@ -3295,7 +3518,7 @@ app.get('/api/img_proxy', async (req: Request, res: Response) => {
     return res.status(400).send('Blocked url');
   }
   try {
-    const response = await fetchWithTimeout(parsed.toString(), { headers: { 'User-Agent': UPSTREAM_HEADERS['User-Agent'], Accept: 'image/*,*/*;q=0.8' } }, 10000);
+    const response = await fetchWithTimeout(parsed.toString(), { headers: { Accept: 'image/*,*/*;q=0.8' } }, 10000);
     if (!response.ok) return res.status(response.status).send('Image fetch failed');
     const ct = response.headers.get('content-type') || 'image/jpeg';
     if (!ct.startsWith('image/')) return res.status(404).send('Not an image');

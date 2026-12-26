@@ -118,11 +118,16 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         const headers: Record<string, string> = {};
         if (sessionId) headers['X-Session-Id'] = sessionId;
 
-        const res = await fetch(`/api/video_details?${q.toString()}`, { headers, cache: 'no-store' });
+        const res = await fetch(`/api/video_details?${q.toString()}`, {
+          headers,
+          credentials: 'same-origin',
+          cache: 'no-store'
+        });
         const data = await res.json().catch(() => ({}));
         if (isCancelled) return;
         if (res.status === 401 || data?.sessionExpired) {
-          onSessionExpired?.(data?.error || data?.msg || 'Session has been terminated. Please login again.');
+          onSessionExpired?.(data?.error || data?.msg || 'Refreshing your Vidyagram session...');
+          setError('Your session is refreshing. Please tap Retry in a moment.');
           return;
         }
         if (!res.ok) {
@@ -270,13 +275,15 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
             if (sessionId) headers['X-Session-Id'] = sessionId;
             const refreshRes = await fetch(`/api/video_details?${q.toString()}`, {
               headers,
+              credentials: 'same-origin',
               cache: 'no-store'
             });
             const refreshed = await refreshRes.json().catch(() => null);
             if (refreshRes.status === 401 || refreshed?.sessionExpired) {
               if (!isDisposed) {
                 hls.destroy();
-                onSessionExpired?.(refreshed?.error || refreshed?.msg || 'Session has been terminated. Please login again.');
+                onSessionExpired?.(refreshed?.error || refreshed?.msg || 'Refreshing your Vidyagram session...');
+                setError('Your session is refreshing. Please tap Retry in a moment.');
               }
               return;
             }
@@ -286,7 +293,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
               refreshed?.file_link ||
               '';
             if (refreshRes.ok && nextUrl && !isDisposed) {
-              const nextSrc = `/video?${sessionParam}url=${encodeURIComponent(nextUrl)}`;
+              const nextSrc = `/video?${sessionParam}${batchParam}url=${encodeURIComponent(nextUrl)}`;
               attachHlsStream(nextSrc, resumeTime);
               return;
             }

@@ -78,10 +78,15 @@ export const CourseView: React.FC<CourseViewProps> = ({
       const headers: Record<string, string> = {};
       if (sessionId) headers['X-Session-Id'] = sessionId;
 
-      const res = await fetch(`/api/folder_contents?${params.toString()}`, { headers });
+      const res = await fetch(`/api/folder_contents?${params.toString()}`, {
+        headers,
+        credentials: 'same-origin',
+        cache: 'no-store'
+      });
       const json = await res.json().catch(() => ({}));
       if (res.status === 401 || json?.sessionExpired) {
-        onSessionExpired?.(json?.error || json?.msg || 'Session has been terminated. Please login again.');
+        onSessionExpired?.(json?.error || json?.msg || 'Refreshing your Vidyagram session...');
+        setError('Your session is refreshing. Please tap Retry in a moment.');
         return;
       }
       if (!res.ok) {
@@ -117,10 +122,14 @@ export const CourseView: React.FC<CourseViewProps> = ({
       if (userId) params.set('user_id', userId);
       const headers: Record<string, string> = {};
       if (sessionId) headers['X-Session-Id'] = sessionId;
-      const res = await fetch(`/api/course_extras?${params.toString()}`, { headers });
+      const res = await fetch(`/api/course_extras?${params.toString()}`, {
+        headers,
+        credentials: 'same-origin',
+        cache: 'no-store'
+      });
       if (res.status === 401) {
         const errJson = await res.json().catch(() => ({}));
-        onSessionExpired?.(errJson?.error || 'Session has been terminated. Please login again.');
+        onSessionExpired?.(errJson?.error || 'Refreshing your Vidyagram session...');
         return;
       }
       if (res.ok) {

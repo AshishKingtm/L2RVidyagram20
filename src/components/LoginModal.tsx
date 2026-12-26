@@ -96,10 +96,6 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         enrolledIds?: string[];
       };
 
-      // Clear password from memory immediately after sending
-      setPassword('');
-      setShowPassword(false);
-
       if (res.status === 503) {
         setStatus({
           type: 'error',
@@ -125,6 +121,8 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         return;
       }
 
+      setPassword('');
+      setShowPassword(false);
       onLoginSuccess({
         session: data.session,
         enrolledIds: Array.isArray(data.enrolledIds) ? data.enrolledIds : [],
@@ -137,7 +135,6 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         setTimeout(() => onClose(), 350);
       }
     } catch {
-      setPassword('');
       setStatus({ type: 'error', msg: 'Network error while connecting to Vidyagram.' });
     } finally {
       setLoggingIn(false);

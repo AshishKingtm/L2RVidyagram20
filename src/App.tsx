@@ -126,32 +126,91 @@ export default function App() {
   const [attemptsVersion, setAttemptsVersion] = useState<number>(0);
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
 
-  const handleSessionExpired = React.useCallback((reason?: string) => {
-    setActiveVideo(null);
-    setActivePdf(null);
-    setActiveBatch(null);
-    setActiveTest(null);
-    setShowTestSeries(false);
-    setShowLoginModal(false);
-    setBatches([]);
-    setBatchesError(null);
-    setEnrolledIds([]);
-    setCurrentTab('new');
-    setSelectedCategory('All');
-    setSearchQuery('');
-    setSession(null);
-    setSessionNotice(
-      reason || 'Your Vidyagram session was terminated or expired. Please sign in again.'
-    );
-    try {
-      localStorage.removeItem('l2rstudy_session');
-      localStorage.removeItem(LEGACY_ENROLLED_STORAGE_KEY);
-      const url = new URL(window.location.href);
-      url.searchParams.delete('id');
-      url.searchParams.delete('courseId');
-      window.history.replaceState({}, '', url.toString());
-    } catch {}
+  const refreshInFlightRef = React.useRef<Promise<UserSession | null> | null>(null);
+
+  const trySilentSessionRefresh = React.useCallback(async (reason?: string): Promise<UserSession | null> => {
+    if (refreshInFlightRef.current) return refreshInFlightRef.current;
+
+    const task = (async (): Promise<UserSession | null> => {
+      try {
+        const res = await fetch('/api/auth/session', {
+          cache: 'no-store',
+          credentials: 'same-origin',
+          headers: { 'X-Requested-With': 'XMLHttpRequest' }
+        });
+
+        if (res.ok) {
+          const data = (await res.json().catch(() => ({}))) as {
+            session?: UserSession;
+            enrolledIds?: string[];
+            batches?: Batch[];
+            reauthWarning?: string;
+          };
+          if (data.session) {
+            setSession(data.session);
+            if (Array.isArray(data.batches) && data.batches.length > 0) {
+              const merged = mergeBatches(data.batches, loadCachedCatalog());
+              setBatches(merged);
+              persistCatalogCache(merged);
+            }
+            if (Array.isArray(data.enrolledIds)) {
+              const cleaned = mergeUniqueStrings(data.enrolledIds);
+              setEnrolledIds(cleaned);
+              persistEnrolledLocal(data.session.userId, cleaned);
+            }
+            setSessionNotice(data.reauthWarning || null);
+            return data.session;
+          }
+        }
+
+        // Only sign out if the server explicitly confirms no session exists on the server at all
+        if (res.status === 401) {
+          const errJson = (await res.json().catch(() => null)) as {
+            reason?: string;
+            msg?: string;
+            error?: string;
+          } | null;
+          setActiveVideo(null);
+          setActivePdf(null);
+          setActiveBatch(null);
+          setActiveTest(null);
+          setShowTestSeries(false);
+          setShowLoginModal(false);
+          setBatches([]);
+          setBatchesError(null);
+          setEnrolledIds([]);
+          setCurrentTab('new');
+          setSelectedCategory('All');
+          setSearchQuery('');
+          setSession(null);
+          setSessionNotice(
+            errJson?.msg || errJson?.error || reason || 'Please sign in again to continue.'
+          );
+          try {
+            localStorage.removeItem('l2rstudy_session');
+            localStorage.removeItem(LEGACY_ENROLLED_STORAGE_KEY);
+            const url = new URL(window.location.href);
+            url.searchParams.delete('id');
+            url.searchParams.delete('courseId');
+            window.history.replaceState({}, '', url.toString());
+          } catch {}
+          return null;
+        }
+      } catch {
+        // Network error — keep the user logged in with current session & cached batches
+      }
+      return null;
+    })().finally(() => {
+      refreshInFlightRef.current = null;
+    });
+
+    refreshInFlightRef.current = task;
+    return task;
   }, []);
+
+  const handleSessionExpired = React.useCallback((reason?: string) => {
+    void trySilentSessionRefresh(reason);
+  }, [trySilentSessionRefresh]);
 
   const persistEnrolledLocal = (userId: string, ids: string[]) => {
     if (!userId) return;
@@ -160,7 +219,7 @@ export default function App() {
     } catch {}
   };
 
-  const fetchAccountBatches = React.useCallback(async (activeSession?: UserSession | null) => {
+  const fetchAccountBatches = React.useCallback(async (activeSession?: UserSession | null, isRetry = false) => {
     if (!activeSession?.sessionId) {
       setBatches([]);
       setLoadingBatches(false);
@@ -178,20 +237,38 @@ export default function App() {
       const data = await res.json().catch(() => ({}));
 
       if (res.status === 401) {
-        handleSessionExpired(data?.error || data?.msg);
+        if (!isRetry) {
+          const refreshed = await trySilentSessionRefresh(data?.error || data?.msg);
+          if (refreshed) {
+            await fetchAccountBatches(refreshed, true);
+            return;
+          }
+        }
         return;
       }
 
       if (res.status === 503) {
-        setBatchesError(
-          data?.error ||
-            'Vidyagram server returned 503 (Service Temporarily Unavailable). Please try again in a moment.'
-        );
+        const cached = loadCachedCatalog();
+        if (cached.length > 0) {
+          setBatches(cached);
+          setBatchesError(null);
+        } else {
+          setBatchesError(
+            data?.error ||
+              'Vidyagram server returned 503 (Service Temporarily Unavailable). Please try again in a moment.'
+          );
+        }
         return;
       }
 
       if (!res.ok) {
-        setBatchesError(data?.error || `Failed to load your batches (${res.status}).`);
+        const cached = loadCachedCatalog();
+        if (cached.length > 0) {
+          setBatches(cached);
+          setBatchesError(null);
+        } else {
+          setBatchesError(data?.error || `Failed to load your batches (${res.status}).`);
+        }
         return;
       }
 
@@ -206,12 +283,14 @@ export default function App() {
       const cached = loadCachedCatalog();
       if (cached.length > 0) {
         setBatches(cached);
+        setBatchesError(null);
+      } else {
+        setBatchesError(e.message || 'Network error while fetching batches.');
       }
-      setBatchesError(e.message || 'Network error while fetching batches.');
     } finally {
       setLoadingBatches(false);
     }
-  }, [handleSessionExpired]);
+  }, [trySilentSessionRefresh]);
 
   // Restore this device's permanent HttpOnly session on app startup
   useEffect(() => {
@@ -292,6 +371,23 @@ export default function App() {
       cancelled = true;
     };
   }, [fetchAccountBatches]);
+
+  // Keep the permanent login session and rolling cookie fresh in the background
+  useEffect(() => {
+    if (!session?.sessionId) return;
+    const keepAlive = () => {
+      void trySilentSessionRefresh();
+    };
+    const interval = window.setInterval(keepAlive, 20 * 60 * 1000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') keepAlive();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [session?.sessionId, trySilentSessionRefresh]);
 
   // Sync URL search params with active batch
   useEffect(() => {
@@ -621,6 +717,17 @@ export default function App() {
           />
         ) : (
           <div className="w-full min-w-0">
+            {sessionNotice && (
+              <div className="mb-4 px-4 py-3 rounded-2xl bg-amber-500/10 border border-amber-500/25 text-amber-200 text-xs flex items-start justify-between gap-3">
+                <span className="leading-relaxed">{sessionNotice}</span>
+                <button
+                  onClick={() => setShowLoginModal(true)}
+                  className="shrink-0 font-semibold underline hover:text-white"
+                >
+                  Account
+                </button>
+              </div>
+            )}
             <div className="relative w-full mb-4 group">
               <div className="absolute inset-y-0 left-0 pl-4 flex items-center pointer-events-none text-zinc-500 group-focus-within:text-zinc-300 transition-colors">
                 <Search className="w-4 h-4" />

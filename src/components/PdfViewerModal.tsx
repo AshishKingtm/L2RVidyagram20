@@ -75,7 +75,11 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
         const headers: Record<string, string> = {};
         if (sessionId) headers['X-Session-Id'] = sessionId;
 
-        const response = await fetch(proxiedUrl, { headers, cache: 'no-store' });
+        const response = await fetch(proxiedUrl, {
+          headers,
+          credentials: 'same-origin',
+          cache: 'no-store'
+        });
         if (!response.ok) {
           let errMsg = `Failed to load notes (${response.status})`;
           try {
@@ -90,7 +94,7 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
           } catch {}
           if (response.status === 401) {
             onSessionExpired?.(errMsg);
-            return;
+            throw new Error('Your session is refreshing. Please tap Retry in a moment.');
           }
           throw new Error(errMsg);
         }
