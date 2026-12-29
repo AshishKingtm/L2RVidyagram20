@@ -118,24 +118,11 @@ function isCloudflareBlockHtml(status: number, contentType: string, bodySnippet:
   return /cloudflare|attention required|cf-error|just a moment|checking your browser/i.test(bodySnippet);
 }
 
-function stripHeaderCaseInsensitive(headers: HeadersInit | undefined, namesToStrip: string[]): Record<string, string> {
-  const out: Record<string, string> = {};
-  const stripSet = new Set(namesToStrip.map((n) => n.toLowerCase()));
-  if (!headers) return out;
-  if (headers instanceof Headers) {
-    headers.forEach((v, k) => {
-      if (!stripSet.has(k.toLowerCase())) out[k] = v;
-    });
-  } else if (Array.isArray(headers)) {
-    for (const [k, v] of headers) {
-      if (!stripSet.has(k.toLowerCase())) out[k] = v;
-    }
-  } else {
-    for (const [k, v] of Object.entries(headers)) {
-      if (v !== undefined && !stripSet.has(k.toLowerCase())) out[k] = String(v);
-    }
-  }
-  return out;
+function extractCloudflareRayId(headers: Headers, bodySnippet: string): string {
+  const fromHeader = String(headers.get('cf-ray') || '').trim();
+  if (fromHeader) return fromHeader;
+  const fromBody = bodySnippet.match(/Cloudflare Ray ID:\s*(?:<[^>]+>)*\s*([a-z0-9-]+)/i)?.[1];
+  return fromBody ? fromBody.trim() : '';
 }
 
 interface NormalizedBatch {
@@ -1197,8 +1184,7 @@ async function fetchWith503Retry(
 ): Promise<globalThis.Response> {
   const { timeoutMs = 12000, maxRetries = 3, label = 'vidyagram', logTextBody = false, signal } = options;
   const safeUrl = sanitizeUrlForLog(url);
-  let activeInit: RequestInit = init;
-  let cfFallbackAttempted = 0;
+  const activeInit: RequestInit = init;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     const res = await fetchWithTimeout(url, activeInit, timeoutMs, signal);
@@ -1224,19 +1210,9 @@ async function fetchWith503Retry(
       });
     }
 
-    // If a WAF/Cloudflare HTML 403 occurs, retry once stripping User-Agent and then Origin/Referer
-    if (res.status === 403 && cfFallbackAttempted < 2 && isCloudflareBlockHtml(res.status, ct, rawSnippet)) {
-      try {
-        await res.body?.cancel();
-      } catch {}
-      cfFallbackAttempted += 1;
-      const stripList = cfFallbackAttempted === 1 ? ['user-agent'] : ['user-agent', 'origin', 'referer'];
-      activeInit = {
-        ...activeInit,
-        headers: stripHeaderCaseInsensitive(activeInit.headers, stripList)
-      };
-      attempt -= 1;
-      continue;
+    // Hard Cloudflare HTML block (WAF/IP/geo rule) cannot be resolved by stripping headers; fail fast instead of hammering upstream
+    if (res.status === 403 && isCloudflareBlockHtml(res.status, ct, rawSnippet)) {
+      return res;
     }
 
     if (res.status !== 503 || attempt >= maxRetries) return res;
@@ -1392,7 +1368,15 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
   }
 
   const digitsOnly = rawLoginId.replace(/\D+/g, '');
-  const normalizedId = !rawLoginId.includes('@') && digitsOnly.length === 10 ? digitsOnly : rawLoginId.includes('@') ? rawLoginId.toLowerCase() : rawLoginId;
+  const normalizedId = rawLoginId.includes('@')
+    ? rawLoginId.toLowerCase()
+    : digitsOnly.length === 10
+    ? digitsOnly
+    : digitsOnly.length === 12 && digitsOnly.startsWith('91')
+    ? digitsOnly.slice(2)
+    : digitsOnly.length === 11 && digitsOnly.startsWith('0')
+    ? digitsOnly.slice(1)
+    : rawLoginId;
 
   try {
     const upstream = await fetchWith503Retry(
@@ -1431,9 +1415,13 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
     if (!json) {
       const ct = upstream.headers.get('content-type') || '';
       if (isCloudflareBlockHtml(upstream.status, ct, rawText)) {
+        const rayId = extractCloudflareRayId(upstream.headers, rawText);
+        const raySuffix = rayId ? ` (Ray ID: ${rayId})` : '';
         return res.status(502).json({
           success: false,
-          msg: 'Vidyagram firewall temporarily blocked this login request (403). Please try again in a moment.'
+          cloudflareBlocked: true,
+          ...(rayId ? { cfRay: rayId } : {}),
+          msg: `Vidyagram's Cloudflare firewall blocked this hosting server's IP/region (403)${raySuffix}. Using an Indian login ID alone will not unblock it because the request comes from the server — deploy the backend on an allowed/Indian server IP or ask Vidyagram to allowlist your server IP.`
         });
       }
       return res.status(502).json({ success: false, msg: `Unexpected response (${upstream.status}).` });
@@ -1495,7 +1483,14 @@ app.post('/api/auth/verify_otp', async (req: Request, res: Response) => {
       }
     })();
     if (!json && isCloudflareBlockHtml(upstream.status, upstream.headers.get('content-type') || '', rawText)) {
-      return res.status(502).json({ success: false, msg: 'Vidyagram firewall temporarily blocked OTP verification (403). Please try again.' });
+      const rayId = extractCloudflareRayId(upstream.headers, rawText);
+      const raySuffix = rayId ? ` (Ray ID: ${rayId})` : '';
+      return res.status(502).json({
+        success: false,
+        cloudflareBlocked: true,
+        ...(rayId ? { cfRay: rayId } : {}),
+        msg: `Vidyagram's Cloudflare firewall blocked this hosting server's IP/region during OTP verification (403)${raySuffix}.`
+      });
     }
     if (!upstream.ok || !json?.data) return res.status(401).json({ success: false, msg: json?.msg || 'Wrong OTP.' });
 
