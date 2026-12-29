@@ -1421,7 +1421,7 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
           success: false,
           cloudflareBlocked: true,
           ...(rayId ? { cfRay: rayId } : {}),
-          msg: `Vidyagram's Cloudflare firewall blocked this hosting server's IP/region (403)${raySuffix}. Using an Indian login ID alone will not unblock it because the request comes from the server — deploy the backend on an allowed/Indian server IP or ask Vidyagram to allowlist your server IP.`
+          msg: `Vidyagram's Cloudflare firewall blocked this server's datacenter IP/request (403)${raySuffix}, even from an Indian region. A middle server usually faces the same block — ask Vidyagram to allowlist your server IP or use an authorized API endpoint via VIDYAGRAM_API_BASE.`
         });
       }
       return res.status(502).json({ success: false, msg: `Unexpected response (${upstream.status}).` });
@@ -1489,7 +1489,7 @@ app.post('/api/auth/verify_otp', async (req: Request, res: Response) => {
         success: false,
         cloudflareBlocked: true,
         ...(rayId ? { cfRay: rayId } : {}),
-        msg: `Vidyagram's Cloudflare firewall blocked this hosting server's IP/region during OTP verification (403)${raySuffix}.`
+        msg: `Vidyagram's Cloudflare firewall blocked this server's datacenter IP/request during OTP verification (403)${raySuffix}.`
       });
     }
     if (!upstream.ok || !json?.data) return res.status(401).json({ success: false, msg: json?.msg || 'Wrong OTP.' });
