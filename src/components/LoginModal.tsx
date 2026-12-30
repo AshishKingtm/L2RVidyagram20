@@ -14,6 +14,11 @@ import {
 } from 'lucide-react';
 import type { Batch, UserSession } from '../types.ts';
 import { APP_ICON } from '../utils/helpers.ts';
+import {
+  loginVidyagram,
+  verifyLoginOtp,
+  VidyagramApiError
+} from '../services/vidyagramApi.ts';
 
 interface LoginModalProps {
   isOpen: boolean;
@@ -73,36 +78,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
     setLoggingIn(true);
     setStatus({ type: 'info', msg: 'Signing in to Vidyagram...' });
     try {
-      const res = await fetch('/api/auth/login', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'XMLHttpRequest'
-        },
-        body: JSON.stringify({
-          loginId: trimmedId,
-          password
-        })
-      });
-
-      const data = (await res.json().catch(() => ({}))) as {
-        success?: boolean;
-        requiresOtp?: boolean;
-        preAuthToken?: string;
-        msg?: string;
-        error?: string;
-        session?: UserSession;
-        enrolledIds?: string[];
-      };
-
-      if (res.status === 503) {
-        setStatus({
-          type: 'error',
-          msg: data.msg || 'Vidyagram server returned 503 (Service Temporarily Unavailable). Please wait a moment and try again.'
-        });
-        return;
-      }
+      const data = await loginVidyagram(trimmedId, password);
 
       if (data.requiresOtp && data.preAuthToken) {
         setPreAuthToken(data.preAuthToken);
@@ -113,10 +89,10 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         return;
       }
 
-      if (!res.ok || !data.success || !data.session) {
+      if (!data.success || !data.session) {
         setStatus({
           type: 'error',
-          msg: data.msg || data.error || 'Invalid Vidyagram ID or password.'
+          msg: data.msg || 'Invalid Vidyagram ID or password.'
         });
         return;
       }
@@ -125,17 +101,19 @@ export const LoginModal: React.FC<LoginModalProps> = ({
       setShowPassword(false);
       onLoginSuccess({
         session: data.session,
-        enrolledIds: Array.isArray(data.enrolledIds) ? data.enrolledIds : [],
-        batches: Array.isArray((data as { batches?: Batch[] }).batches)
-          ? (data as { batches?: Batch[] }).batches
-          : undefined
+        enrolledIds: [],
+        batches: Array.isArray(data.batches) ? data.batches : undefined
       });
       setStatus({ type: 'success', msg: 'Logged in! Loading your batches...' });
       if (!required) {
         setTimeout(() => onClose(), 350);
       }
-    } catch {
-      setStatus({ type: 'error', msg: 'Network error while connecting to Vidyagram.' });
+    } catch (err: unknown) {
+      const msg =
+        err instanceof VidyagramApiError
+          ? err.message
+          : (err as Error)?.message || 'Network error while connecting to Vidyagram.';
+      setStatus({ type: 'error', msg });
     } finally {
       setLoggingIn(false);
     }
@@ -152,36 +130,9 @@ export const LoginModal: React.FC<LoginModalProps> = ({
     setLoggingIn(true);
     setStatus({ type: 'info', msg: 'Verifying OTP...' });
     try {
-      const res = await fetch('/api/auth/verify_otp', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'XMLHttpRequest'
-        },
-        body: JSON.stringify({
-          otp: cleanedOtp,
-          preAuthToken,
-          loginId: loginId.trim()
-        })
-      });
+      const data = await verifyLoginOtp(cleanedOtp, preAuthToken, loginId.trim());
 
-      const data = (await res.json().catch(() => ({}))) as {
-        success?: boolean;
-        msg?: string;
-        session?: UserSession;
-        enrolledIds?: string[];
-      };
-
-      if (res.status === 503) {
-        setStatus({
-          type: 'error',
-          msg: data.msg || 'Vidyagram server returned 503 (Service Temporarily Unavailable). Please try again in a moment.'
-        });
-        return;
-      }
-
-      if (!res.ok || !data.success || !data.session) {
+      if (!data.success || !data.session) {
         setStatus({ type: 'error', msg: data.msg || 'Wrong OTP. Please try again.' });
         return;
       }
@@ -190,17 +141,19 @@ export const LoginModal: React.FC<LoginModalProps> = ({
       setOtp('');
       onLoginSuccess({
         session: data.session,
-        enrolledIds: Array.isArray(data.enrolledIds) ? data.enrolledIds : [],
-        batches: Array.isArray((data as { batches?: Batch[] }).batches)
-          ? (data as { batches?: Batch[] }).batches
-          : undefined
+        enrolledIds: [],
+        batches: Array.isArray(data.batches) ? data.batches : undefined
       });
       setStatus({ type: 'success', msg: 'Logged in! Loading your batches...' });
       if (!required) {
         setTimeout(() => onClose(), 350);
       }
-    } catch {
-      setStatus({ type: 'error', msg: 'Network error while verifying OTP.' });
+    } catch (err: unknown) {
+      const msg =
+        err instanceof VidyagramApiError
+          ? err.message
+          : (err as Error)?.message || 'Network error while verifying OTP.';
+      setStatus({ type: 'error', msg });
     } finally {
       setLoggingIn(false);
     }

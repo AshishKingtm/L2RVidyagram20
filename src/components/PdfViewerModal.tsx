@@ -15,6 +15,11 @@ import {
   AlertCircle,
   RefreshCw
 } from 'lucide-react';
+import {
+  buildCorsProxyUrl,
+  resolvePdfDownloadUrl,
+  VidyagramApiError
+} from '../services/vidyagramApi.ts';
 
 interface PdfViewerModalProps {
   pdfUrl: string;
@@ -53,14 +58,11 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [useIframeFallback, setUseIframeFallback] = useState(false);
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const [resolvedUrl, setResolvedUrl] = useState<string | null>(null);
+  const [resolvedFileName, setResolvedFileName] = useState<string>('');
   const [retryNonce, setRetryNonce] = useState(0);
 
-  // Proxied URL for fetching binary data and for downloading
-  const proxiedUrl = `/api/pdf_proxy?url=${encodeURIComponent(pdfUrl)}${
-    batchId ? `&batch_id=${encodeURIComponent(String(batchId))}` : ''
-  }${sessionId ? `&session_id=${encodeURIComponent(sessionId)}` : ''}`;
-
-  // Load PDF via pdfjsLib
+  // Resolve signed PDF URL directly via Vidyagram API, then load bytes in-browser with CORS fallback
   useEffect(() => {
     let isCancelled = false;
     let activeBlobUrl: string | null = null;
@@ -69,34 +71,55 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
     setPdfDoc(null);
     setUseIframeFallback(false);
     setBlobUrl(null);
+    setResolvedUrl(null);
+    setResolvedFileName('');
 
     async function loadPdf() {
+      let directUrl = '';
       try {
-        const headers: Record<string, string> = {};
-        if (sessionId) headers['X-Session-Id'] = sessionId;
+        const resolved = await resolvePdfDownloadUrl(pdfUrl);
+        if (isCancelled) return;
+        directUrl = resolved.url;
+        setResolvedUrl(resolved.url);
+        setResolvedFileName(resolved.fileName || '');
+      } catch (err: unknown) {
+        if (isCancelled) return;
+        if (err instanceof VidyagramApiError && err.sessionExpired) {
+          onSessionExpired?.(err.message);
+          setError('Your session is refreshing. Please tap Retry in a moment.');
+          setLoading(false);
+          return;
+        }
+        const msg =
+          err instanceof VidyagramApiError
+            ? err.message
+            : (err as Error)?.message || 'Unable to resolve PDF notes link.';
+        setError(msg);
+        setLoading(false);
+        return;
+      }
 
-        const response = await fetch(proxiedUrl, {
-          headers,
-          credentials: 'same-origin',
-          cache: 'no-store'
-        });
+      try {
+        let response: Response;
+        try {
+          response = await fetch(directUrl, {
+            mode: 'cors',
+            credentials: 'omit',
+            cache: 'no-store'
+          });
+        } catch (directErr) {
+          const proxyUrl = buildCorsProxyUrl(directUrl);
+          if (!proxyUrl) throw directErr;
+          response = await fetch(proxyUrl, {
+            mode: 'cors',
+            credentials: 'omit',
+            cache: 'no-store'
+          });
+        }
         if (!response.ok) {
-          let errMsg = `Failed to load notes (${response.status})`;
-          try {
-            const ct = response.headers.get('content-type') || '';
-            if (ct.includes('application/json')) {
-              const errJson = (await response.json()) as { error?: string; msg?: string };
-              errMsg = errJson.error || errJson.msg || errMsg;
-            } else {
-              const errText = (await response.text()).trim();
-              if (errText && errText.length < 240) errMsg = errText;
-            }
-          } catch {}
-          if (response.status === 401) {
-            onSessionExpired?.(errMsg);
-            throw new Error('Your session is refreshing. Please tap Retry in a moment.');
-          }
-          throw new Error(errMsg);
+          throw new Error(
+            `Failed to load PDF (${response.status}). You can open it directly in a new tab below.`
+          );
         }
 
         const arrayBuffer = await response.arrayBuffer();
@@ -146,8 +169,13 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
         }
       } catch (err: unknown) {
         if (isCancelled) return;
-        const e = err as Error;
-        setError(e.message || 'Unable to open PDF notes.');
+        const msg = (err as Error)?.message || '';
+        const isCors = /failed to fetch|networkerror|load failed|cors/i.test(msg);
+        setError(
+          isCors
+            ? 'The browser was blocked by CORS when reading this PDF inline. Use "Open PDF Directly" below to view or download it.'
+            : msg || 'Unable to open PDF notes inline. Try opening it directly below.'
+        );
         setLoading(false);
       }
     }
@@ -160,7 +188,7 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
         URL.revokeObjectURL(activeBlobUrl);
       }
     };
-  }, [proxiedUrl, sessionId, retryNonce, onSessionExpired]);
+  }, [pdfUrl, retryNonce, onSessionExpired]);
 
   // Render current page onto canvas
   useEffect(() => {
@@ -229,9 +257,13 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
   };
 
   const handleDownload = () => {
+    const targetHref = blobUrl || resolvedUrl;
+    if (!targetHref) return;
     const a = document.createElement('a');
-    a.href = proxiedUrl;
-    a.download = `${pdfTitle.replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`;
+    a.href = targetHref;
+    a.download = resolvedFileName || `${pdfTitle.replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -270,14 +302,16 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
 
           {/* Action Buttons */}
           <div className="flex items-center gap-1.5 sm:gap-2">
-            <button
-              onClick={handleDownload}
-              className="px-2.5 py-1.5 sm:px-3 sm:py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all shadow-md btn-click-effect"
-              title="Download PDF to device"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Download</span>
-            </button>
+            {(blobUrl || resolvedUrl) && (
+              <button
+                onClick={handleDownload}
+                className="px-2.5 py-1.5 sm:px-3 sm:py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all shadow-md btn-click-effect"
+                title="Download PDF to device"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Download</span>
+              </button>
+            )}
 
             <button
               onClick={toggleFullscreen}
@@ -372,7 +406,18 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
               <AlertCircle className="w-10 h-10 text-rose-400 mb-3" />
               <h3 className="text-white text-sm sm:text-base font-bold mb-1.5">Unable to Open Notes</h3>
               <p className="text-stone-300 text-xs mb-5 leading-relaxed">{error}</p>
-              <div className="flex items-center gap-2.5">
+              <div className="flex flex-wrap items-center justify-center gap-2.5">
+                {resolvedUrl && (
+                  <a
+                    href={resolvedUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Open PDF Directly</span>
+                  </a>
+                )}
                 <button
                   type="button"
                   onClick={() => setRetryNonce((n) => n + 1)}

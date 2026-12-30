@@ -21,6 +21,11 @@ import {
 import type { Batch, ContentItem, BreadcrumbItem, CourseExtrasResponse, CourseTestItem } from '../types.ts';
 import { formatDuration, formatDateTime, TELEGRAM_URL } from '../utils/helpers.ts';
 import { loadLocalAttempts } from './TestPlayerModal.tsx';
+import {
+  fetchCourseExtras,
+  fetchFolderContents,
+  VidyagramApiError
+} from '../services/vidyagramApi.ts';
 
 interface CourseViewProps {
   batch: Batch;
@@ -68,80 +73,41 @@ export const CourseView: React.FC<CourseViewProps> = ({
     setError(null);
 
     try {
-      const params = new URLSearchParams({
-        course_id: String(batch.id),
-        parent_id: currentFolder.id,
-        start: '0'
-      });
-      if (userId) params.set('user_id', userId);
-
-      const headers: Record<string, string> = {};
-      if (sessionId) headers['X-Session-Id'] = sessionId;
-
-      const res = await fetch(`/api/folder_contents?${params.toString()}`, {
-        headers,
-        credentials: 'same-origin',
-        cache: 'no-store'
-      });
-      const json = await res.json().catch(() => ({}));
-      if (res.status === 401 || json?.sessionExpired) {
-        onSessionExpired?.(json?.error || json?.msg || 'Refreshing your Vidyagram session...');
+      const data = await fetchFolderContents(batch.id, currentFolder.id);
+      setItems(data);
+    } catch (err: unknown) {
+      if (err instanceof VidyagramApiError && err.sessionExpired) {
+        onSessionExpired?.(err.message);
         setError('Your session is refreshing. Please tap Retry in a moment.');
         return;
       }
-      if (!res.ok) {
-        const msg =
-          res.status === 503
-            ? json?.error || 'Vidyagram server returned 503 (Service Temporarily Unavailable). Please try again in a moment.'
-            : json?.error || json?.message || `Failed to load course contents (${res.status})`;
-        setError(msg);
-        return;
-      }
-
-      if (json.status === 200 && Array.isArray(json.data)) {
-        setItems(json.data);
-      } else if (Array.isArray(json)) {
-        setItems(json);
-      } else {
-        setItems([]);
-      }
-    } catch (err: unknown) {
-      const e = err as Error;
-      console.warn('Fetch contents warning:', e?.message || e);
-      setError(e.message || 'Unable to load contents');
+      const msg =
+        err instanceof VidyagramApiError
+          ? err.message
+          : (err as Error)?.message || 'Unable to load contents';
+      console.warn('Fetch contents warning:', msg);
+      setError(msg);
     } finally {
       setLoading(false);
     }
-  }, [batch.id, currentFolder.id, userId, sessionId, onSessionExpired]);
+  }, [batch.id, currentFolder.id, onSessionExpired]);
 
   const fetchExtras = useCallback(async () => {
     setExtrasLoading(true);
     setExtrasAttempted(true);
     try {
-      const params = new URLSearchParams({ course_id: String(batch.id) });
-      if (userId) params.set('user_id', userId);
-      const headers: Record<string, string> = {};
-      if (sessionId) headers['X-Session-Id'] = sessionId;
-      const res = await fetch(`/api/course_extras?${params.toString()}`, {
-        headers,
-        credentials: 'same-origin',
-        cache: 'no-store'
-      });
-      if (res.status === 401) {
-        const errJson = await res.json().catch(() => ({}));
-        onSessionExpired?.(errJson?.error || 'Refreshing your Vidyagram session...');
+      const data = await fetchCourseExtras(batch.id);
+      setExtras(data);
+    } catch (err: unknown) {
+      if (err instanceof VidyagramApiError && err.sessionExpired) {
+        onSessionExpired?.(err.message);
         return;
       }
-      if (res.ok) {
-        const data = (await res.json()) as CourseExtrasResponse;
-        setExtras(data);
-      }
-    } catch (err) {
-      console.warn('Could not load live/test extras:', err);
+      console.warn('Could not load live/test extras:', (err as Error)?.message || err);
     } finally {
       setExtrasLoading(false);
     }
-  }, [batch.id, userId, sessionId, onSessionExpired]);
+  }, [batch.id, onSessionExpired]);
 
   useEffect(() => {
     setNavigationStack([{ id: '-1', title: batch.title }]);

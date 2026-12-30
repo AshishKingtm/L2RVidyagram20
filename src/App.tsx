@@ -16,17 +16,43 @@ import { LoginModal } from './components/LoginModal.tsx';
 import { TestSeriesView } from './components/TestSeriesView.tsx';
 import { TestPlayerModal } from './components/TestPlayerModal.tsx';
 import type { Batch, ContentItem, UserSession, CourseTestItem } from './types.ts';
+import {
+  clearStoredSession,
+  fetchMyCourses,
+  loadStoredSession,
+  logoutVidyagram,
+  refreshVidyagramTokenDetailed,
+  validateStoredSession,
+  VidyagramApiError
+} from './services/vidyagramApi.ts';
 
 const LEGACY_ENROLLED_STORAGE_KEY = 'l2rstudy_enrolled';
-const CATALOG_CACHE_KEY = 'l2rstudy_global_batch_catalog';
+const LEGACY_CATALOG_CACHE_KEY = 'l2rstudy_global_batch_catalog';
 
 function getEnrolledStorageKey(userId: string): string {
   return `l2rstudy_enrolled_${String(userId || '').trim()}`;
 }
 
-function loadCachedCatalog(): Batch[] {
+function getCatalogStorageKey(userId: string): string {
+  return `l2rstudy_batch_catalog_${String(userId || '').trim()}`;
+}
+
+function loadEnrolledLocal(userId: string): string[] {
+  if (!userId) return [];
   try {
-    const raw = localStorage.getItem(CATALOG_CACHE_KEY);
+    const raw = localStorage.getItem(getEnrolledStorageKey(userId));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? mergeUniqueStrings(parsed.map(String)) : [];
+  } catch {
+    return [];
+  }
+}
+
+function loadCachedCatalog(userId?: string): Batch[] {
+  if (!userId) return [];
+  try {
+    const raw = localStorage.getItem(getCatalogStorageKey(userId));
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -44,9 +70,10 @@ function loadCachedCatalog(): Batch[] {
   }
 }
 
-function persistCatalogCache(list: Batch[]): void {
+function persistCatalogCache(list: Batch[], userId?: string): void {
+  if (!userId) return;
   try {
-    // Store only non-sensitive shared catalog metadata (never auth tokens or credentials)
+    // Store only non-sensitive catalog metadata scoped to the logged-in user (never tokens or passwords).
     const sanitized = list.map((item) => ({
       id: item.id,
       title: String(item.title || 'Batch'),
@@ -54,7 +81,7 @@ function persistCatalogCache(list: Batch[]): void {
       category: String(item.category || 'All'),
       tag: String(item.tag || 'BATCH')
     }));
-    localStorage.setItem(CATALOG_CACHE_KEY, JSON.stringify(sanitized));
+    localStorage.setItem(getCatalogStorageKey(userId), JSON.stringify(sanitized));
   } catch {}
 }
 
@@ -128,89 +155,31 @@ export default function App() {
 
   const refreshInFlightRef = React.useRef<Promise<UserSession | null> | null>(null);
 
-  const trySilentSessionRefresh = React.useCallback(async (reason?: string): Promise<UserSession | null> => {
-    if (refreshInFlightRef.current) return refreshInFlightRef.current;
-
-    const task = (async (): Promise<UserSession | null> => {
-      try {
-        const res = await fetch('/api/auth/session', {
-          cache: 'no-store',
-          credentials: 'same-origin',
-          headers: { 'X-Requested-With': 'XMLHttpRequest' }
-        });
-
-        if (res.ok) {
-          const data = (await res.json().catch(() => ({}))) as {
-            session?: UserSession;
-            enrolledIds?: string[];
-            batches?: Batch[];
-            reauthWarning?: string;
-          };
-          if (data.session) {
-            setSession(data.session);
-            if (Array.isArray(data.batches) && data.batches.length > 0) {
-              const merged = mergeBatches(data.batches, loadCachedCatalog());
-              setBatches(merged);
-              persistCatalogCache(merged);
-            }
-            if (Array.isArray(data.enrolledIds)) {
-              const cleaned = mergeUniqueStrings(data.enrolledIds);
-              setEnrolledIds(cleaned);
-              persistEnrolledLocal(data.session.userId, cleaned);
-            }
-            setSessionNotice(data.reauthWarning || null);
-            return data.session;
-          }
-        }
-
-        // Only sign out if the server explicitly confirms no session exists on the server at all
-        if (res.status === 401) {
-          const errJson = (await res.json().catch(() => null)) as {
-            reason?: string;
-            msg?: string;
-            error?: string;
-          } | null;
-          setActiveVideo(null);
-          setActivePdf(null);
-          setActiveBatch(null);
-          setActiveTest(null);
-          setShowTestSeries(false);
-          setShowLoginModal(false);
-          setBatches([]);
-          setBatchesError(null);
-          setEnrolledIds([]);
-          setCurrentTab('new');
-          setSelectedCategory('All');
-          setSearchQuery('');
-          setSession(null);
-          setSessionNotice(
-            errJson?.msg || errJson?.error || reason || 'Please sign in again to continue.'
-          );
-          try {
-            localStorage.removeItem('l2rstudy_session');
-            localStorage.removeItem(LEGACY_ENROLLED_STORAGE_KEY);
-            const url = new URL(window.location.href);
-            url.searchParams.delete('id');
-            url.searchParams.delete('courseId');
-            window.history.replaceState({}, '', url.toString());
-          } catch {}
-          return null;
-        }
-      } catch {
-        // Network error — keep the user logged in with current session & cached batches
-      }
-      return null;
-    })().finally(() => {
-      refreshInFlightRef.current = null;
-    });
-
-    refreshInFlightRef.current = task;
-    return task;
+  const clearSessionUiState = React.useCallback((noticeMsg: string | null) => {
+    clearStoredSession();
+    setActiveVideo(null);
+    setActivePdf(null);
+    setActiveBatch(null);
+    setActiveTest(null);
+    setShowTestSeries(false);
+    setShowLoginModal(false);
+    setBatches([]);
+    setBatchesError(null);
+    setEnrolledIds([]);
+    setCurrentTab('new');
+    setSelectedCategory('All');
+    setSearchQuery('');
+    setSession(null);
+    setSessionNotice(noticeMsg);
+    try {
+      localStorage.removeItem('l2rstudy_session');
+      localStorage.removeItem(LEGACY_ENROLLED_STORAGE_KEY);
+      const url = new URL(window.location.href);
+      url.searchParams.delete('id');
+      url.searchParams.delete('courseId');
+      window.history.replaceState({}, '', url.toString());
+    } catch {}
   }, []);
-
-  const handleSessionExpired = React.useCallback((reason?: string) => {
-    void trySilentSessionRefresh(reason);
-  }, [trySilentSessionRefresh]);
 
   const persistEnrolledLocal = (userId: string, ids: string[]) => {
     if (!userId) return;
@@ -219,145 +188,194 @@ export default function App() {
     } catch {}
   };
 
-  const fetchAccountBatches = React.useCallback(async (activeSession?: UserSession | null, isRetry = false) => {
-    if (!activeSession?.sessionId) {
-      setBatches([]);
-      setLoadingBatches(false);
-      return;
-    }
+  const trySilentSessionRefresh = React.useCallback(
+    async (reason?: string): Promise<UserSession | null> => {
+      if (refreshInFlightRef.current) return refreshInFlightRef.current;
 
-    setLoadingBatches(true);
-    setBatchesError(null);
-    try {
-      const res = await fetch('/api/batches', {
-        cache: 'no-store',
-        credentials: 'same-origin',
-        headers: { 'X-Session-Id': activeSession.sessionId }
+      const task = (async (): Promise<UserSession | null> => {
+        const stored = loadStoredSession();
+        if (!stored) {
+          clearSessionUiState(reason || 'Please sign in again to continue.');
+          return null;
+        }
+        const status = await refreshVidyagramTokenDetailed(true);
+        if (status === 'expired') {
+          clearSessionUiState(reason || 'Your Vidyagram session expired. Please sign in again.');
+          return null;
+        }
+        if (status === 'error') {
+          // Keep current session & visible batches on transient CORS/network/firewall glitches.
+          if (reason) setSessionNotice(reason);
+          return null;
+        }
+        const updated = loadStoredSession();
+        if (!updated) {
+          clearSessionUiState(reason || 'Your Vidyagram session expired. Please sign in again.');
+          return null;
+        }
+        const nextSession: UserSession = {
+          sessionId: updated.sessionId,
+          deviceId: updated.deviceId,
+          userId: updated.userId,
+          loginId: updated.loginId,
+          firstName: updated.firstName,
+          syncedAt: updated.syncedAt,
+          permanent: true
+        };
+        setSession(nextSession);
+        setSessionNotice(null);
+        return nextSession;
+      })().finally(() => {
+        refreshInFlightRef.current = null;
       });
-      const data = await res.json().catch(() => ({}));
 
-      if (res.status === 401) {
-        if (!isRetry) {
-          const refreshed = await trySilentSessionRefresh(data?.error || data?.msg);
-          if (refreshed) {
-            await fetchAccountBatches(refreshed, true);
-            return;
+      refreshInFlightRef.current = task;
+      return task;
+    },
+    [clearSessionUiState]
+  );
+
+  const handleSessionExpired = React.useCallback(
+    (reason?: string) => {
+      void trySilentSessionRefresh(reason);
+    },
+    [trySilentSessionRefresh]
+  );
+
+  const fetchAccountBatches = React.useCallback(
+    async (activeSession?: UserSession | null, isRetry = false, force = false): Promise<string | null> => {
+      if (!activeSession?.sessionId || !activeSession?.userId) {
+        setBatches([]);
+        setLoadingBatches(false);
+        return null;
+      }
+
+      setLoadingBatches(true);
+      setBatchesError(null);
+      const cached = loadCachedCatalog(activeSession.userId);
+      try {
+        const list = await fetchMyCourses({ force });
+        if (list.length > 0) {
+          const merged = mergeBatches(list, []);
+          setBatches(merged);
+          persistCatalogCache(merged, activeSession.userId);
+        } else if (cached.length > 0) {
+          setBatches(cached);
+        } else {
+          setBatches([]);
+        }
+        return null;
+      } catch (err: unknown) {
+        if (err instanceof VidyagramApiError && err.sessionExpired) {
+          if (!isRetry) {
+            const refreshed = await trySilentSessionRefresh(err.message);
+            if (refreshed) {
+              return fetchAccountBatches(refreshed, true, true);
+            }
           }
+          return err.message;
         }
-        return;
-      }
 
-      if (res.status === 503) {
-        const cached = loadCachedCatalog();
+        const msg =
+          err instanceof VidyagramApiError
+            ? err.message
+            : (err as Error)?.message || 'Network error while fetching batches.';
         if (cached.length > 0) {
           setBatches(cached);
           setBatchesError(null);
-        } else {
-          setBatchesError(
-            data?.error ||
-              'Vidyagram server returned 503 (Service Temporarily Unavailable). Please try again in a moment.'
-          );
+          setSessionNotice(msg);
+          return null;
         }
-        return;
+        setBatchesError(msg);
+        return msg;
+      } finally {
+        setLoadingBatches(false);
       }
+    },
+    [trySilentSessionRefresh]
+  );
 
-      if (!res.ok) {
-        const cached = loadCachedCatalog();
-        if (cached.length > 0) {
-          setBatches(cached);
-          setBatchesError(null);
-        } else {
-          setBatchesError(data?.error || `Failed to load your batches (${res.status}).`);
-        }
-        return;
-      }
-
-      const list: Batch[] = Array.isArray(data?.new) ? data.new : [];
-      const merged = mergeBatches(list, loadCachedCatalog());
-      setBatches(merged);
-      if (merged.length > 0) {
-        persistCatalogCache(merged);
-      }
-    } catch (err: unknown) {
-      const e = err as Error;
-      const cached = loadCachedCatalog();
-      if (cached.length > 0) {
-        setBatches(cached);
-        setBatchesError(null);
-      } else {
-        setBatchesError(e.message || 'Network error while fetching batches.');
-      }
-    } finally {
-      setLoadingBatches(false);
-    }
-  }, [trySilentSessionRefresh]);
-
-  // Restore this device's permanent HttpOnly session on app startup
+  // Restore this device's saved Vidyagram JWT session from localStorage on startup
   useEffect(() => {
     let cancelled = false;
 
     async function init() {
-      // Remove any legacy shared token/enrolled/catalog cache from localStorage
+      // Remove legacy cookie-era keys (keep l2rstudy_auth_session and per-user caches intact)
       try {
         localStorage.removeItem('l2rstudy_catalog_cache');
+        localStorage.removeItem(LEGACY_CATALOG_CACHE_KEY);
         localStorage.removeItem('l2rstudy_session');
         localStorage.removeItem(LEGACY_ENROLLED_STORAGE_KEY);
       } catch {}
 
-      try {
-        const sessRes = await fetch('/api/auth/session', {
-          cache: 'no-store',
-          credentials: 'same-origin',
-          headers: { 'X-Requested-With': 'XMLHttpRequest' }
-        });
-
-        if (!cancelled && sessRes.ok) {
-          const sessData = (await sessRes.json()) as {
-            session?: UserSession;
-            enrolledIds?: string[];
-            batches?: Batch[];
-          };
-          if (sessData.session) {
-            setSession(sessData.session);
-            const mergedCatalog = mergeBatches(
-              Array.isArray(sessData.batches) ? sessData.batches : [],
-              loadCachedCatalog()
-            );
-            if (mergedCatalog.length > 0) {
-              setBatches(mergedCatalog);
-              persistCatalogCache(mergedCatalog);
-            }
-            if (Array.isArray(sessData.enrolledIds)) {
-              const cleaned = mergeUniqueStrings(sessData.enrolledIds);
-              setEnrolledIds(cleaned);
-              persistEnrolledLocal(sessData.session.userId, cleaned);
-            }
-            setRestoringSession(false);
-            await fetchAccountBatches(sessData.session);
-            return;
-          }
-        }
-
-        if (!cancelled && sessRes.status === 401) {
-          const errJson = (await sessRes.json().catch(() => null)) as {
-            reason?: string;
-            msg?: string;
-            error?: string;
-          } | null;
+      const stored = loadStoredSession();
+      if (!stored) {
+        if (!cancelled) {
           setSession(null);
           setEnrolledIds([]);
-          // Show expiry notice only when an existing saved token expired or became invalid
-          if (errJson?.reason === 'expired' || errJson?.reason === 'invalid') {
-            setSessionNotice(
-              errJson.msg || errJson.error || 'Your saved login session expired. Please sign in again.'
-            );
+          setRestoringSession(false);
+        }
+        return;
+      }
+
+      const publicSession: UserSession = {
+        sessionId: stored.sessionId,
+        deviceId: stored.deviceId,
+        userId: stored.userId,
+        loginId: stored.loginId,
+        firstName: stored.firstName,
+        syncedAt: stored.syncedAt,
+        permanent: true
+      };
+
+      const savedEnrolled = loadEnrolledLocal(stored.userId);
+      const cachedCatalog = loadCachedCatalog(stored.userId);
+
+      if (!cancelled) {
+        setSession(publicSession);
+        setEnrolledIds(savedEnrolled);
+        if (cachedCatalog.length > 0) {
+          setBatches(cachedCatalog);
+        }
+      }
+
+      try {
+        const result = await validateStoredSession();
+        if (cancelled) return;
+
+        if (result.expired || !result.session) {
+          setSession(null);
+          setEnrolledIds([]);
+          setBatches([]);
+          setSessionNotice(
+            result.warning || 'Your saved login session expired. Please sign in again.'
+          );
+          setRestoringSession(false);
+          return;
+        }
+
+        setSession(result.session);
+        if (result.batches.length > 0) {
+          const merged = mergeBatches(result.batches, []);
+          setBatches(merged);
+          persistCatalogCache(merged, result.session.userId);
+          setBatchesError(null);
+          setSessionNotice(null);
+        } else if (result.warning) {
+          if (cachedCatalog.length === 0) {
+            setBatchesError(result.warning);
           } else {
-            setSessionNotice(null);
+            setSessionNotice(result.warning);
           }
         }
-      } catch {
+      } catch (err: unknown) {
         if (!cancelled) {
-          setSessionNotice('Could not reach the server to verify your saved login. Please try again.');
+          const msg = (err as Error)?.message || 'Could not reach Vidyagram to verify your saved login.';
+          if (cachedCatalog.length === 0) {
+            setBatchesError(msg);
+          } else {
+            setSessionNotice(msg);
+          }
         }
       }
 
@@ -370,7 +388,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [fetchAccountBatches]);
+  }, []);
 
   // Keep the permanent login session and rolling cookie fresh in the background
   useEffect(() => {
@@ -416,22 +434,6 @@ export default function App() {
         persistEnrolledLocal(session.userId, next);
       }
 
-      if (session?.sessionId) {
-        fetch('/api/user/sync', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Requested-With': 'XMLHttpRequest',
-            'X-Session-Id': session.sessionId
-          },
-          body: JSON.stringify({
-            sessionId: session.sessionId,
-            enrolledIds: next
-          })
-        }).catch(() => {});
-      }
-
       return next;
     });
   };
@@ -445,13 +447,14 @@ export default function App() {
     setActiveVideo(null);
     setActivePdf(null);
     setActiveBatch(null);
+    const userCatalog = loadCachedCatalog(payload.session.userId);
     const mergedCatalog = mergeBatches(
       Array.isArray(payload.batches) ? payload.batches : [],
-      loadCachedCatalog()
+      userCatalog
     );
     setBatches(mergedCatalog);
-    if (mergedCatalog.length > 0) {
-      persistCatalogCache(mergedCatalog);
+    if (Array.isArray(payload.batches) && payload.batches.length > 0) {
+      persistCatalogCache(mergedCatalog, payload.session.userId);
     }
     setBatchesError(null);
     setCurrentTab('new');
@@ -467,58 +470,24 @@ export default function App() {
       window.history.replaceState({}, '', url.toString());
     } catch {}
 
-    const nextEnrolled = mergeUniqueStrings(payload.enrolledIds);
+    const nextEnrolled = mergeUniqueStrings(payload.enrolledIds, loadEnrolledLocal(payload.session.userId));
     setEnrolledIds(nextEnrolled);
     persistEnrolledLocal(payload.session.userId, nextEnrolled);
 
-    void fetchAccountBatches(payload.session);
+    void fetchAccountBatches(payload.session, false, true);
   };
 
   const handleSyncNow = async () => {
     if (!session) return;
-    await fetchAccountBatches(session);
-    if (batchesError) {
-      throw new Error(batchesError);
+    const errMsg = await fetchAccountBatches(session, false, true);
+    if (errMsg) {
+      throw new Error(errMsg);
     }
   };
 
   const handleLogout = async () => {
-    if (session?.sessionId) {
-      try {
-        await fetch('/api/auth/logout', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Requested-With': 'XMLHttpRequest',
-            'X-Session-Id': session.sessionId
-          },
-          body: JSON.stringify({ sessionId: session.sessionId })
-        });
-      } catch {}
-    }
-    setActiveVideo(null);
-    setActivePdf(null);
-    setActiveBatch(null);
-    setActiveTest(null);
-    setShowTestSeries(false);
-    setShowLoginModal(false);
-    setBatches([]);
-    setBatchesError(null);
-    setEnrolledIds([]);
-    setCurrentTab('new');
-    setSelectedCategory('All');
-    setSearchQuery('');
-    setSessionNotice(null);
-    setSession(null);
-    try {
-      localStorage.removeItem('l2rstudy_session');
-      localStorage.removeItem(LEGACY_ENROLLED_STORAGE_KEY);
-      const url = new URL(window.location.href);
-      url.searchParams.delete('id');
-      url.searchParams.delete('courseId');
-      window.history.replaceState({}, '', url.toString());
-    } catch {}
+    await logoutVidyagram();
+    clearSessionUiState(null);
   };
 
   const handleOpenBatch = (batch: Batch) => {
@@ -781,7 +750,7 @@ export default function App() {
                 <h3 className="text-base font-semibold text-white mb-2">Unable to Load Your Batches</h3>
                 <p className="text-zinc-300 text-xs sm:text-sm max-w-lg mb-5 leading-relaxed">{batchesError}</p>
                 <button
-                  onClick={() => fetchAccountBatches(session)}
+                  onClick={() => void fetchAccountBatches(session, false, true)}
                   className="px-5 py-2.5 rounded-xl bg-white hover:bg-zinc-100 text-[#07080c] text-xs font-bold inline-flex items-center gap-2 transition-colors"
                 >
                   <RefreshCw className="w-3.5 h-3.5" />

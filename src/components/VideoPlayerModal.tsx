@@ -21,6 +21,11 @@ import {
   RefreshCw
 } from 'lucide-react';
 import type { VideoDetails } from '../types.ts';
+import {
+  buildCorsProxyUrl,
+  fetchVideoDetails,
+  VidyagramApiError
+} from '../services/vidyagramApi.ts';
 
 interface VideoPlayerModalProps {
   courseId: string | number;
@@ -108,40 +113,13 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
     async function loadVideo() {
       try {
-        const q = new URLSearchParams({
-          course_id: String(courseId),
-          batch_id: String(courseId),
-          video_id: String(videoId)
+        const data = await fetchVideoDetails(courseId, String(videoId), {
+          force: retryNonce > 0
         });
-        if (userId) q.set('user_id', userId);
-        if (sessionId) q.set('session_id', sessionId);
-        const headers: Record<string, string> = {};
-        if (sessionId) headers['X-Session-Id'] = sessionId;
-
-        const res = await fetch(`/api/video_details?${q.toString()}`, {
-          headers,
-          credentials: 'same-origin',
-          cache: 'no-store'
-        });
-        const data = await res.json().catch(() => ({}));
         if (isCancelled) return;
-        if (res.status === 401 || data?.sessionExpired) {
-          onSessionExpired?.(data?.error || data?.msg || 'Refreshing your Vidyagram session...');
-          setError('Your session is refreshing. Please tap Retry in a moment.');
-          return;
-        }
-        if (!res.ok) {
-          const fallbackMsg =
-            res.status === 503
-              ? 'Vidyagram server returned 503 (Service Temporarily Unavailable). Please wait a moment and try again.'
-              : 'Failed to load lecture details from server';
-          setError(data?.error || data?.msg || fallbackMsg);
-          return;
-        }
 
         if (data && (data.success || data.video_id || data.decoded_video_link || data.file_link)) {
           setVideoData(data);
-          // Pick best quality or fallback stream link
           const defaultUrl =
             data.qualities?.[0]?.url ||
             data.decoded_video_link ||
@@ -149,13 +127,21 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
             '';
           setSelectedQualityUrl(defaultUrl);
         } else {
-          setError(data?.error || 'Video stream could not be loaded');
+          setError('Video stream could not be loaded');
         }
       } catch (err: unknown) {
         if (isCancelled) return;
-        const e = err as Error;
-        console.warn('Video load warning:', e?.message || e);
-        setError(e.message || 'Failed to play this lecture');
+        if (err instanceof VidyagramApiError && err.sessionExpired) {
+          onSessionExpired?.(err.message);
+          setError('Your session is refreshing. Please tap Retry in a moment.');
+          return;
+        }
+        const msg =
+          err instanceof VidyagramApiError
+            ? err.message
+            : (err as Error)?.message || 'Failed to play this lecture';
+        console.warn('Video load warning:', msg);
+        setError(msg);
       } finally {
         if (!isCancelled) setLoading(false);
       }
@@ -189,22 +175,16 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       hlsRef.current = null;
     }
 
-    const alreadyProxied =
-      selectedQualityUrl.startsWith('/video?') ||
-      selectedQualityUrl.startsWith('/api/video_proxy?');
     const isHls =
       videoData?.stream_type === 'hls' ||
-      alreadyProxied ||
       /\.m3u8(\?|#|$)/i.test(selectedQualityUrl) ||
       selectedQualityUrl.includes('hlsproxy.php');
-    const sessionParam = sessionId ? `session_id=${encodeURIComponent(sessionId)}&` : '';
-    const batchParam = courseId ? `batch_id=${encodeURIComponent(String(courseId))}&` : '';
-    const streamSrc = alreadyProxied
-      ? selectedQualityUrl
-      : `/video?${sessionParam}${batchParam}url=${encodeURIComponent(selectedQualityUrl)}`;
+    // Stream directly from the signed Vidyagram/CDN URL (no backend /video proxy).
+    const streamSrc = selectedQualityUrl;
 
     let networkRetries = 0;
     let tokenRefreshes = 0;
+    let triedCorsProxy = false;
 
     const attachHlsStream = (src: string, resumeAtSec = 0) => {
       if (isDisposed) return;
@@ -263,41 +243,24 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           tokenRefreshes += 1;
           try {
             const resumeTime = video.currentTime || 0;
-            const q = new URLSearchParams({
-              course_id: String(courseId),
-              batch_id: String(courseId),
-              video_id: String(videoId),
-              force: '1'
-            });
-            if (userId) q.set('user_id', userId);
-            if (sessionId) q.set('session_id', sessionId);
-            const headers: Record<string, string> = {};
-            if (sessionId) headers['X-Session-Id'] = sessionId;
-            const refreshRes = await fetch(`/api/video_details?${q.toString()}`, {
-              headers,
-              credentials: 'same-origin',
-              cache: 'no-store'
-            });
-            const refreshed = await refreshRes.json().catch(() => null);
-            if (refreshRes.status === 401 || refreshed?.sessionExpired) {
-              if (!isDisposed) {
-                hls.destroy();
-                onSessionExpired?.(refreshed?.error || refreshed?.msg || 'Refreshing your Vidyagram session...');
-                setError('Your session is refreshing. Please tap Retry in a moment.');
-              }
-              return;
-            }
+            const refreshed = await fetchVideoDetails(courseId, String(videoId), { force: true });
             const nextUrl =
               refreshed?.qualities?.[0]?.url ||
               refreshed?.decoded_video_link ||
               refreshed?.file_link ||
               '';
-            if (refreshRes.ok && nextUrl && !isDisposed) {
-              const nextSrc = `/video?${sessionParam}${batchParam}url=${encodeURIComponent(nextUrl)}`;
-              attachHlsStream(nextSrc, resumeTime);
+            if (nextUrl && !isDisposed) {
+              attachHlsStream(nextUrl, resumeTime);
               return;
             }
-          } catch {}
+          } catch (refreshErr: unknown) {
+            if (refreshErr instanceof VidyagramApiError && refreshErr.sessionExpired && !isDisposed) {
+              hls.destroy();
+              onSessionExpired?.(refreshErr.message);
+              setError('Your session is refreshing. Please tap Retry in a moment.');
+              return;
+            }
+          }
         }
 
         if (data.fatal) {
@@ -307,6 +270,14 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                 hls.destroy();
                 onSessionExpired?.('Your Vidyagram session was terminated or expired. Please sign in again.');
                 return;
+              }
+              if ((!httpCode || httpCode === 0) && !triedCorsProxy) {
+                const proxiedStream = buildCorsProxyUrl(src);
+                if (proxiedStream && !isDisposed) {
+                  triedCorsProxy = true;
+                  attachHlsStream(proxiedStream, video.currentTime || 0);
+                  return;
+                }
               }
               if (httpCode !== 503 && httpCode !== 403 && networkRetries < 2) {
                 networkRetries += 1;
@@ -322,7 +293,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                 } else if (httpCode) {
                   setError(`Video stream returned HTTP ${httpCode}. Please retry or open class notes.`);
                 } else {
-                  setError('Network error while streaming this lecture. Please try again.');
+                  setError('Stream was blocked by CORS or network error while loading directly in the browser. Check your connection, set VITE_CORS_PROXY_URL, or use the direct video link.');
                 }
               }
               break;
@@ -562,14 +533,27 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           <div className="flex flex-col items-center gap-3 p-6 text-center max-w-md z-10 bg-[#121017] border border-rose-500/30 rounded-3xl mx-4">
             <AlertCircle className="w-10 h-10 text-rose-400" />
             <p className="text-white font-bold text-sm sm:text-base">{error}</p>
-            <button
-              type="button"
-              onClick={() => setRetryNonce((n) => n + 1)}
-              className="px-5 py-2.5 bg-white hover:bg-zinc-100 text-[#07080c] rounded-xl text-xs font-bold inline-flex items-center gap-2 shadow-lg transition-transform active:scale-95"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-              <span>Retry Stream</span>
-            </button>
+            <div className="flex flex-wrap items-center justify-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => setRetryNonce((n) => n + 1)}
+                className="px-5 py-2.5 bg-white hover:bg-zinc-100 text-[#07080c] rounded-xl text-xs font-bold inline-flex items-center gap-2 shadow-lg transition-transform active:scale-95"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Retry Stream</span>
+              </button>
+              {selectedQualityUrl && /^https?:\/\//i.test(selectedQualityUrl) && !ytVideoId && (
+                <a
+                  href={selectedQualityUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-4 py-2.5 bg-white/10 hover:bg-white/20 text-white border border-white/15 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Open Direct Link</span>
+                </a>
+              )}
+            </div>
             {videoData?.player_url ? (
               <button
                 onClick={() => setPlayerMode('iframe')}

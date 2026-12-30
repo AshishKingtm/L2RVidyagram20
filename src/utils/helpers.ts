@@ -146,10 +146,10 @@ export function sanitizeHtml(rawHtml?: string): string {
           }
           if (name === 'src') {
             const val = attr.value.trim();
-            if (!/^(https?:\/\/|data:image\/(?:png|jpeg|jpg|gif|webp);base64,|\/api\/img_proxy)/i.test(val)) {
+            if (!/^(https?:\/\/|data:image\/(?:png|jpeg|jpg|gif|webp);base64,)/i.test(val)) {
               el.removeAttribute(attr.name);
-            } else if (/^https?:\/\//i.test(val) && !val.startsWith('/api/img_proxy')) {
-              el.setAttribute('src', `/api/img_proxy?url=${encodeURIComponent(val)}`);
+            } else if (/^https?:\/\//i.test(val)) {
+              el.setAttribute('src', val);
               el.setAttribute('referrerpolicy', 'no-referrer');
             }
           }

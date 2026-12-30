@@ -25,6 +25,13 @@ import type {
   LocalTestAttemptRecord
 } from '../types.ts';
 import { formatTimer, sanitizeHtml } from '../utils/helpers.ts';
+import {
+  fetchTestInstructions,
+  fetchTestQuestions,
+  fetchTestSolutions,
+  submitTestAttempt,
+  VidyagramApiError
+} from '../services/vidyagramApi.ts';
 
 interface TestPlayerModalProps {
   test: CourseTestItem;
@@ -140,12 +147,6 @@ export const TestPlayerModal: React.FC<TestPlayerModalProps> = ({
   questionTimesRef.current = questionTimes;
   elapsedSecsRef.current = elapsedSecs;
 
-  const headers = useMemo(() => {
-    const h: Record<string, string> = {};
-    if (sessionId) h['X-Session-Id'] = sessionId;
-    return h;
-  }, [sessionId]);
-
   const currentSection = sections[activeSecIdx];
   const currentQuestion: TestQuestion | undefined = currentSection?.questions?.[activeQIdx];
 
@@ -183,18 +184,23 @@ export const TestPlayerModal: React.FC<TestPlayerModalProps> = ({
     let cancelled = false;
     setLoadingMeta(true);
     setMetaError(null);
-    fetch(`/api/tests/${encodeURIComponent(seriesId)}/instructions`, { headers })
-      .then((r) => r.json())
+    fetchTestInstructions(seriesId)
       .then((json) => {
         if (cancelled) return;
-        const ins = json?.instructions;
+        const ins = json?.instructions as { generalInstructionEnglish?: string; generalInstructionHindi?: string } | null;
         setInstructionsMap({
           en: String(ins?.generalInstructionEnglish || ''),
           hi: String(ins?.generalInstructionHindi || '')
         });
       })
-      .catch((e) => {
-        if (!cancelled) setMetaError(e.message || 'Could not load instructions.');
+      .catch((e: unknown) => {
+        if (!cancelled) {
+          setMetaError(
+            e instanceof VidyagramApiError
+              ? e.message
+              : (e as Error)?.message || 'Could not load instructions.'
+          );
+        }
       })
       .finally(() => {
         if (!cancelled) setLoadingMeta(false);
@@ -202,16 +208,15 @@ export const TestPlayerModal: React.FC<TestPlayerModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [seriesId, initialMode, headers]);
+  }, [seriesId, initialMode]);
 
   const loadSolutions = useCallback(async () => {
     setLoadingSolutions(true);
     setSolutionError(null);
     try {
-      const res = await fetch(`/api/tests/${encodeURIComponent(seriesId)}/solutions`, { headers });
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok || !Array.isArray(json?.sections) || json.sections.length === 0) {
-        setSolutionError(json?.error || 'Detailed solutions are not available for this test yet.');
+      const json = await fetchTestSolutions(seriesId);
+      if (!Array.isArray(json?.sections) || json.sections.length === 0) {
+        setSolutionError('Detailed solutions are not available for this test yet.');
         return;
       }
       setSolutionSections(json.sections);
@@ -221,11 +226,15 @@ export const TestPlayerModal: React.FC<TestPlayerModalProps> = ({
         setAnswers(local.answers || {});
       }
     } catch (e: unknown) {
-      setSolutionError((e as Error).message || 'Failed to load solutions.');
+      setSolutionError(
+        e instanceof VidyagramApiError
+          ? e.message
+          : (e as Error)?.message || 'Failed to load solutions.'
+      );
     } finally {
       setLoadingSolutions(false);
     }
-  }, [seriesId, headers]);
+  }, [seriesId]);
 
   useEffect(() => {
     if (initialMode === 'solution') {
@@ -241,25 +250,20 @@ export const TestPlayerModal: React.FC<TestPlayerModalProps> = ({
     flushCurrentQuestionTime();
 
     try {
-      const res = await fetch(`/api/tests/${encodeURIComponent(seriesId)}/submit`, {
-        method: 'POST',
-        headers: { ...headers, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          answers: answersRef.current,
-          marked: markedRef.current,
-          visited: visitedRef.current,
-          questionTimes: questionTimesRef.current,
-          timeSpentSecs: elapsedSecsRef.current,
-          totalTimeMins: durationMins,
-          testType: test.testType || 'test-series',
-          packageId: test.packageId,
-          courseId: test.courseId
-        })
+      const json = await submitTestAttempt(seriesId, {
+        answers: answersRef.current,
+        marked: markedRef.current,
+        visited: visitedRef.current,
+        questionTimes: questionTimesRef.current,
+        timeSpentSecs: elapsedSecsRef.current,
+        totalTimeMins: durationMins,
+        testType: test.testType || 'test-series',
+        packageId: test.packageId,
+        courseId: test.courseId
       });
-      const json = (await res.json().catch(() => ({}))) as TestSubmitResult & { error?: string };
-      if (!res.ok || !json?.success) {
+      if (!json?.success) {
         submittedRef.current = false;
-        setExamError(json?.error || 'Failed to submit test. Please try again.');
+        setExamError('Failed to submit test. Please try again.');
         setSubmitting(false);
         return;
       }
@@ -287,11 +291,15 @@ export const TestPlayerModal: React.FC<TestPlayerModalProps> = ({
       setMode('result');
     } catch (e: unknown) {
       submittedRef.current = false;
-      setExamError((e as Error).message || 'Network error while submitting test.');
+      setExamError(
+        e instanceof VidyagramApiError
+          ? e.message
+          : (e as Error)?.message || 'Network error while submitting test.'
+      );
     } finally {
       setSubmitting(false);
     }
-  }, [seriesId, headers, durationMins, test, flushCurrentQuestionTime, onAttemptSaved]);
+  }, [seriesId, durationMins, test, flushCurrentQuestionTime, onAttemptSaved]);
 
   // Countdown timer in exam mode
   useEffect(() => {
@@ -315,10 +323,9 @@ export const TestPlayerModal: React.FC<TestPlayerModalProps> = ({
     setExamError(null);
     submittedRef.current = false;
     try {
-      const res = await fetch(`/api/tests/${encodeURIComponent(seriesId)}/questions`, { headers });
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok || !Array.isArray(json?.sections) || json.sections.length === 0) {
-        setExamError(json?.error || 'Questions are not available for this test right now.');
+      const json = await fetchTestQuestions(seriesId);
+      if (!Array.isArray(json?.sections) || json.sections.length === 0) {
+        setExamError('Questions are not available for this test right now.');
         return;
       }
       const secs = json.sections as TestSection[];
@@ -336,7 +343,11 @@ export const TestPlayerModal: React.FC<TestPlayerModalProps> = ({
       setActiveQIdx(0);
       setMode('exam');
     } catch (e: unknown) {
-      setExamError((e as Error).message || 'Failed to load test questions.');
+      setExamError(
+        e instanceof VidyagramApiError
+          ? e.message
+          : (e as Error)?.message || 'Failed to load test questions.'
+      );
     } finally {
       setLoadingQuestions(false);
     }
